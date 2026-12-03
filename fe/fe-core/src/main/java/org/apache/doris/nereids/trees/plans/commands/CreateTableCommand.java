@@ -57,6 +57,7 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -68,6 +69,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 /**
@@ -119,12 +121,16 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             sinkQuery = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
                     ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
         }
+        AtomicReference<Runnable> rollback = new AtomicReference<>();
+        createTableInfo.setCtasRollbackRegistrar(rollback::set);
         try {
             if (Env.getCurrentEnv().createTable(this.createTableInfo)) {
                 return;
             }
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
+        } finally {
+            createTableInfo.setCtasRollbackRegistrar(null);
         }
 
         try {
@@ -145,11 +151,12 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 }
             }
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx);
+                handleFallbackFailedCtas(ctx, rollback.get(), ctx.getState().getErrorMessage());
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx);
-            throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
+            String reason = handleFallbackFailedCtas(ctx, rollback.get(), "Failed to execute CTAS Reason: "
+                    + e.getMessage());
+            throw new AnalysisException(reason, e);
         }
     }
 
@@ -185,9 +192,6 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             DataType dataType = s.getDataType().conversion();
             if (dataType instanceof VariantType) {
                 dataType = ((VariantType) dataType).withoutPredefinedFields();
-            }
-            if (dataType.isVarBinaryType()) {
-                throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             if (i == 0 && dataType.isStringType()) {
                 // first column of olap table can not be string type.
@@ -252,8 +256,16 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
     }
 
-    void handleFallbackFailedCtas(ConnectContext ctx) {
+    String handleFallbackFailedCtas(ConnectContext ctx, Runnable pluginRollback, String reason) {
+        // A data commit may already reference this table's files. Keep the table available for inspection.
+        if (ctx.getState().getErrType() == QueryState.ErrType.TRANSACTION_RESOLUTION_UNKNOWN) {
+            return reason;
+        }
         try {
+            if (pluginRollback != null) {
+                pluginRollback.run();
+                return reason;
+            }
             Env.getCurrentEnv().dropTable(
                     createTableInfo.getCtlName(),
                     createTableInfo.getDbName(),
@@ -266,9 +278,12 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                     true
             );
         } catch (Exception e) {
-            // TODO: refactor it with normal error process.
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
+            String message = reason == null || reason.isEmpty()
+                    ? e.getMessage() : reason + ". CTAS cleanup: " + e.getMessage();
+            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, message);
+            return message;
         }
+        return reason;
     }
 
     boolean targetTableExists(ConnectContext ctx) {

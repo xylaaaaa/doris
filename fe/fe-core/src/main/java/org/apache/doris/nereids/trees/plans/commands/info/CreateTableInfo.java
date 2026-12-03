@@ -109,6 +109,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -142,6 +143,8 @@ public class CreateTableInfo {
     private String dbName;
     private String tableName;
     private List<IndexDefinition> indexes;
+    private Consumer<Runnable> ctasRollbackRegistrar;
+
     private List<String> ctasColumns;
     private String engineName;
     /**
@@ -350,6 +353,14 @@ public class CreateTableInfo {
         this.keysType = keysType;
     }
 
+    public void setCtasRollbackRegistrar(Consumer<Runnable> registrar) {
+        ctasRollbackRegistrar = registrar;
+    }
+
+    public Consumer<Runnable> getCtasRollbackRegistrar() {
+        return ctasRollbackRegistrar;
+    }
+
     public void setCtasColumns(List<String> ctasColumns) {
         this.ctasColumns = ctasColumns;
     }
@@ -488,7 +499,7 @@ public class CreateTableInfo {
                 throw new AnalysisException(
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
-            if (columnDef.getType().isVarBinaryType()) {
+            if (columnDef.getType().isVarBinaryType() && targetIsInternalCatalog) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             if (columnDef.getType().isDateType() && Config.disable_datev1) {

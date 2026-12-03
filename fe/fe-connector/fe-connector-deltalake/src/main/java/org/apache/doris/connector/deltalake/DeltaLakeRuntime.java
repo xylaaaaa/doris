@@ -92,6 +92,10 @@ final class DeltaLakeRuntime implements AutoCloseable {
         return kerberos || explicitUser ? HadoopAuthenticator.getHadoopAuthenticator(configuration) : null;
     }
 
+    DeltaLakeFileIO fileIO() {
+        return fileIO;
+    }
+
     Engine engine(DeltaLakeTableReference reference) {
         return resolver.engine(reference, engine);
     }
@@ -103,6 +107,15 @@ final class DeltaLakeRuntime implements AutoCloseable {
     Collection<String> partitionColumnsToNormalize(Snapshot snapshot) {
         Set<String> observed = normalizedPartitionColumns.getIfPresent(snapshot);
         return observed != null ? observed : snapshot.getPartitionColumnNames();
+    }
+
+    DeltaLakeUnityCatalog.WriteStorage writeStorage(DeltaLakeTableReference reference) throws IOException {
+        Map<String, String> configured = storageContext.getStorageContext().getBackendStorageProperties();
+        if (resolver instanceof DeltaLakeUnityCatalog uc) {
+            return uc.writeStorage(reference, engine, fileIO, configured);
+        }
+        return new DeltaLakeUnityCatalog.WriteStorage(engine, fileIO,
+                resolver.backendProperties(reference, configured));
     }
 
     Map<String, String> backendProperties(DeltaLakeTableReference reference) throws IOException {
