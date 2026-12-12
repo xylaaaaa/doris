@@ -314,7 +314,7 @@ final class DeltaLakeRowChangeReports {
         JsonNode count = stats.get("numRecords");
         if (count != null && !count.isNull()
                 && (!count.isIntegralNumber() || !count.canConvertToLong() || count.longValue() != records)) {
-            throw new DorisConnectorException("Delta DELETE source row count changed");
+            throw new DorisConnectorException("Delta source row count changed");
         }
         JsonNode tight = stats.get("tightBounds");
         if (tight != null && !tight.isNull() && !tight.isBoolean()) {

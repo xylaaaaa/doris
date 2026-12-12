@@ -186,8 +186,9 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
         }
     }
 
-    @Test
-    void trackedUpdateCannotUseAnUnassignedRowRange() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"UPDATE", "MERGE"})
+    void trackedChangesCannotUseAnUnassignedRowRange(WriteOperation operation) throws Exception {
         table = warehouse.resolve("db/t");
         location = table.toUri().toString();
         DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
@@ -197,13 +198,20 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
         var session = new TestingConnectorSession("a-b");
         var base = latest();
         var handle = new DeltaLakeTableHandle("db", "t", base);
-        var scan = DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, WriteOperation.UPDATE);
+        var scan = DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, operation);
+        Assertions.assertThrows(DorisConnectorException.class, () -> scan.candidates(false));
+        if (operation == WriteOperation.MERGE) {
+            Assertions.assertEquals(Map.of(), scan.candidates(true));
+        } else {
+            Assertions.assertThrows(DorisConnectorException.class, () -> scan.candidates(true));
+        }
         try (var c = connector()) {
             var request = ConnectorScanRequest.builder(handle, List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build();
             var error = Assertions.assertThrows(DorisConnectorException.class,
                     () -> c.getScanPlanProvider(handle).planScan(session, request));
             Assertions.assertTrue(error.getMessage().contains("missing.parquet"), error.getMessage());
             Assertions.assertThrows(DorisConnectorException.class, scan::candidates);
+            Assertions.assertThrows(DorisConnectorException.class, () -> scan.candidates(true));
         }
     }
 

@@ -74,11 +74,17 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     @Override
     public Set<WriteOperation> supportedOperations() {
         return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                WriteOperation.DELETE, WriteOperation.UPDATE);
+                WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE);
     }
 
     static boolean isRowChange(WriteOperation operation) {
-        return operation == WriteOperation.DELETE || operation == WriteOperation.UPDATE;
+        return operation == WriteOperation.DELETE || operation == WriteOperation.UPDATE
+                || operation == WriteOperation.MERGE;
+    }
+
+    @Override
+    public boolean requiresMergeMatchTracking() {
+        return true;
     }
 
     @Override
@@ -180,8 +186,13 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public Optional<List<ConnectorColumn>> getWriteColumns(ConnectorSession session, ConnectorTableHandle handle,
             Optional<String> branchName) {
         rejectBranch(branchName);
-        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime, cache);
+        var table = (DeltaLakeTableHandle) handle;
+        Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
         DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan != null && scan.operation() == WriteOperation.MERGE && scan.owns(session, table)) {
+            return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(snapshot));
+        }
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
     }
 
@@ -300,7 +311,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaKernelCompat.validateRowChange(base, runtime.properties.getCatalogType(), operation);
         verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
-        var targets = scan.candidates();
+        var targets = scan.candidates(handle.isWritesDataFiles());
         boolean vectors = DeltaKernelCompat.writesDeletionVectors(base);
         boolean images = operation != WriteOperation.DELETE;
         var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
@@ -314,8 +325,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         if (!vectors || images) {
             boolean cdf = DeltaKernelCompat.changeDataFeedEnabled(base);
             boolean tracking = DeltaKernelCompat.rowTrackingEnabled(base);
-            capability = images ? "deltalake-merge"
-                    : (cdf || tracking ? "deltalake-delete-cow-v2" : "deltalake-delete-cow");
+            if (images) {
+                capability = operation == WriteOperation.MERGE ? "deltalake-merge-v2" : "deltalake-merge";
+            } else {
+                capability = cdf || tracking ? "deltalake-delete-cow-v2" : "deltalake-delete-cow";
+            }
             if (tracking) {
                 DeltaKernelCompat.configureRowTracking(base, sink);
                 for (var file : targets.values()) {

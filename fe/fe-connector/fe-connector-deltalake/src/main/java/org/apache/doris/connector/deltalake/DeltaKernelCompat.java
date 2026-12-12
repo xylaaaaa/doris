@@ -1058,7 +1058,7 @@ final class DeltaKernelCompat {
                 try {
                     result.updateVector(add, change);
                 } catch (IOException e) {
-                    throw new DorisConnectorException("Invalid Delta DELETE source statistics: " + path, e);
+                    throw new DorisConnectorException("Invalid Delta source statistics: " + path, e);
                 }
             }
             return true;
@@ -1680,7 +1680,7 @@ final class DeltaKernelCompat {
         long deleted = deletionCardinality(row);
         OptionalLong count = numRecords(row);
         if (deleted < 0 || count.isPresent() && deleted > count.getAsLong()) {
-            throw new DorisConnectorException("Invalid Delta DELETE file statistics: " + target.getOriginalFilePath());
+            throw new DorisConnectorException("Invalid Delta file statistics: " + target.getOriginalFilePath());
         }
         count.ifPresent(target::setNumRecords);
         InternalScanFileUtils.getBaseRowId(row).ifPresent(target::setBaseRowId);

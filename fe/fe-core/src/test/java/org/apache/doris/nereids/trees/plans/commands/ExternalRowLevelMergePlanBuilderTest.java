@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeNotMatchedClause;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -130,6 +131,44 @@ public class ExternalRowLevelMergePlanBuilderTest {
         InOrder metadataOrder = Mockito.inOrder(table);
         metadataOrder.verify(table).resolveWriteColumns(Optional.empty());
         metadataOrder.verify(table).getWriteSchemaSnapshot();
+    }
+
+    @Test
+    public void matchOnlyAndDeleteOnceAreOptInAndCarryTheTargetLocator() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setStatementContext(new StatementContext());
+        ctx.setThreadLocalInfo();
+        Column rowId = new Column(Column.ICEBERG_ROWID_COL, ScalarType.createStringType());
+        rowId.setIsVisible(false);
+        Column data = new Column("id", ScalarType.INT);
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.doReturn(Mockito.mock(ExternalDatabase.class)).when(table).getDatabase();
+        Mockito.doReturn(Mockito.mock(PluginDrivenExternalTable.WriteSchemaSnapshot.class))
+                .when(table).getWriteSchemaSnapshot();
+        Mockito.doReturn(Optional.of(ImmutableList.of(data))).when(table).resolveWriteColumns(Optional.empty());
+        Mockito.doReturn(ImmutableList.of(data, rowId)).when(table).getFullSchema();
+        LogicalPlan source = new LogicalOneRowRelation(new RelationId(0),
+                ImmutableList.of(new UnboundAlias(new IntegerLiteral(1), "id")));
+        for (boolean tracking : new boolean[] {true, false}) {
+            Mockito.when(table.requiresMergeMatchTracking()).thenReturn(tracking);
+            for (boolean conditional : new boolean[] {true, false}) {
+                MergeMatchedClause delete = new MergeMatchedClause(
+                        conditional ? Optional.of(BooleanLiteral.FALSE) : Optional.empty(), ImmutableList.of(), true);
+                ExternalRowLevelMergePlanBuilder builder = new ExternalRowLevelMergePlanBuilder(
+                        ImmutableList.of("db", "t"), Optional.of("dest"), Optional.empty(), source,
+                        BooleanLiteral.TRUE, ImmutableList.of(delete), ImmutableList.of());
+                List<NamedExpression> output = ((LogicalProject<?>) builder.buildMergePlan(ctx, table).child(0))
+                        .getProjects();
+                Expression op = output.get(0);
+                Assertions.assertEquals(tracking && conditional, op.anyMatch(expr ->
+                        isLiteral(expr, Byte.toString(MergeOperation.MATCH_ONLY_OPERATION_NUMBER))));
+                Assertions.assertEquals(tracking && !conditional, op.anyMatch(expr ->
+                        isLiteral(expr, Byte.toString(MergeOperation.DELETE_ONCE_OPERATION_NUMBER))));
+                Assertions.assertTrue(output.get(1).anyMatch(expr -> expr instanceof UnboundSlot
+                        && ((UnboundSlot) expr).getNameParts().equals(
+                                ImmutableList.of("dest", Column.ICEBERG_ROWID_COL))));
+            }
+        }
     }
 
     @Test

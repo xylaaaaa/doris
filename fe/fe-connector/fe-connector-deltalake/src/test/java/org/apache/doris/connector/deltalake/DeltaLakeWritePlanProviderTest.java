@@ -59,6 +59,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
@@ -154,24 +155,31 @@ class DeltaLakeWritePlanProviderTest {
                 Optional.empty());
     }
 
-    @Test
-    void updateRequiresTheRightTargetScanAndAWorkerThatUnderstandsBothImages() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"UPDATE", "MERGE"})
+    void changesRequireTheRightScanAndWorker(WriteOperation operation) throws Exception {
         version(0, SCHEMA, LEGACY, Map.of());
         Request bound = bind(Map.of());
         var table = bound.table();
         var writes = connector.getWritePlanProvider(table);
         Assertions.assertTrue(writes.requiresRowLevelWriteDistribution());
+        Assertions.assertTrue(writes.requiresMergeMatchTracking());
         var update = new Request(table, bound.columns(), bound.identity(), Map.of(),
-                WriteOperation.UPDATE, false, Optional.empty());
+                operation, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, update));
-        metadata.validateRowLevelDmlMode(session, table, WriteOperation.UPDATE);
+        metadata.validateRowLevelDmlMode(session, table, operation);
+        var columns = writes.getWriteColumns(session, table, Optional.empty()).orElseThrow();
+        Assertions.assertNull(columns.get(0).getDefaultValueSql());
+        Assertions.assertEquals(operation == WriteOperation.MERGE ? "NULL" : null,
+                columns.get(1).getDefaultValueSql());
         connector.getScanPlanProvider(table).planScan(session, ConnectorScanRequest.builder(table,
                 List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build());
         var delete = new Request(table, bound.columns(), bound.identity(), Map.of(),
                 WriteOperation.DELETE, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
         var plan = writes.planWrite(session, update).getDataSink();
-        Assertions.assertEquals("deltalake-merge", plan.getRequiredWorkerCapability());
+        Assertions.assertEquals(operation == WriteOperation.MERGE ? "deltalake-merge-v2" : "deltalake-merge",
+                plan.getRequiredWorkerCapability());
         var sink = plan.getDeltalakeTableSink();
         Assertions.assertEquals(TDeltaLakeWriteMode.MERGE_COW, sink.getWriteMode());
         Assertions.assertTrue(sink.isSetCowScanParams() && sink.isSetCowWriteSchema());
@@ -179,7 +187,7 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertEquals(Map.of(), sink.getDeleteTargetFiles());
         var explain = new StringBuilder();
         writes.appendExplainInfo(explain, "", session, update);
-        Assertions.assertTrue(explain.toString().contains("DELTA LAKE UPDATE"));
+        Assertions.assertTrue(explain.toString().contains("DELTA LAKE " + operation));
         Assertions.assertTrue(explain.toString().contains("rowMode=MERGE_COW"));
     }
 
@@ -222,7 +230,7 @@ class DeltaLakeWritePlanProviderTest {
         Request request = bind(Map.of("p", ""));
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
         Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                WriteOperation.DELETE, WriteOperation.UPDATE),
+                WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
                 writes.supportedOperations());
         Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, writes.getRowChangeStyle());
         Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
@@ -629,7 +637,7 @@ class DeltaLakeWritePlanProviderTest {
                 ConnectorMetadata md = remote.getMetadata(session);
                 ConnectorTransaction tx = md.beginTransaction(session)) {
             Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                    WriteOperation.DELETE, WriteOperation.UPDATE),
+                    WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
                     remote.getWritePlanProvider().supportedOperations());
             Assertions.assertNotNull(tx);
         }

@@ -173,7 +173,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         DeltaLakeTableHandle handle = (DeltaLakeTableHandle) request.getTableHandle();
         DeltaLakeStatementScope.recordRead(session, handle, runtime);
         if (classifyDeleteScan(session, handle, request) != null) {
-            throw new DorisConnectorException("Delta DELETE requires a complete target scan before planning the sink");
+            throw new DorisConnectorException("Delta row change requires a complete target scan before planning "
+                    + "the sink");
         }
         if (handle.kind().systemTable != null) {
             return runtime.execute(() -> handle.kind().systemTable.streamSplits(
@@ -332,7 +333,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             return null;
         }
         if (scan == null || request.isCountPushdown() || request.isAggregatePushdown()) {
-            throw new DorisConnectorException("Delta DELETE requires a pinned, non-aggregate target scan");
+            throw new DorisConnectorException("Delta row change requires a pinned, non-aggregate target scan");
         }
         scan.verify(session, handle, handle.getVersion());
         return scan;
@@ -373,7 +374,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeDeleteScan target) {
         DeltaLakeScanMetrics metrics = newScanMetrics(session, handle, snapshot);
         try {
-            DeltaLakeDeleteScan.Files files = target == null ? null : target.new Files();
+            DeltaLakeDeleteScan.Files files = target == null ? null : target.beginFiles();
             List<ConnectorScanRange> ranges = planRanges(session, request, handle, snapshot, metrics, files);
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
             if (files != null) {

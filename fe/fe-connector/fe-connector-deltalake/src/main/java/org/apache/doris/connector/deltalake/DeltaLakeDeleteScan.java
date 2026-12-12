@@ -67,7 +67,8 @@ final class DeltaLakeDeleteScan {
     private DeltaLakeGlueCatalog.DeleteRegistration glueRegistration;
     private boolean unfiltered;
     private volatile boolean additionalRead;
-    private volatile Map<String, TDeltaLakeDeleteTargetFile> candidates;
+    private Map<String, TDeltaLakeDeleteTargetFile> candidates;
+    private int pendingScans;
 
     DeltaLakeDeleteScan(ConnectorSession session, DeltaLakeTableHandle target, Snapshot snapshot,
             WriteOperation operation) {
@@ -97,7 +98,7 @@ final class DeltaLakeDeleteScan {
 
     synchronized void checkRegistration(DeltaLakeGlueCatalog.DeleteRegistration current) {
         if (glueRegistration != null && !glueRegistration.equals(current)) {
-            throw new DorisConnectorException("Delta Glue registration changed during DELETE");
+            throw new DorisConnectorException("Delta Glue registration changed during " + operation);
         }
         glueRegistration = current;
     }
@@ -113,7 +114,8 @@ final class DeltaLakeDeleteScan {
 
     void verify(ConnectorSession session, DeltaLakeTableHandle handle, long pinnedVersion) {
         if (!owns(session, handle) || pinnedVersion != version) {
-            throw new DorisConnectorException("Delta DELETE target changed during planning: " + handle.getPath());
+            throw new DorisConnectorException("Delta " + operation + " target changed during planning: "
+                    + handle.getPath());
         }
     }
 
@@ -131,7 +133,8 @@ final class DeltaLakeDeleteScan {
             files.forEach((path, file) -> {
                 var previous = union.putIfAbsent(path, file);
                 if (previous != null && !previous.equals(file)) {
-                    throw new DorisConnectorException("Conflicting Delta DELETE target scans for " + path);
+                    throw new DorisConnectorException("Conflicting Delta " + operation + " target scans for "
+                            + path);
                 }
             });
             files = union;
@@ -164,17 +167,38 @@ final class DeltaLakeDeleteScan {
     }
 
     Map<String, TDeltaLakeDeleteTargetFile> candidates() {
-        var files = candidates;
-        if (files == null) {
-            throw new DorisConnectorException("Missing Delta DELETE target scan for " + target.getPath());
+        return candidates(false);
+    }
+
+    synchronized Map<String, TDeltaLakeDeleteTargetFile> candidates(boolean writesData) {
+        if (pendingScans != 0) {
+            throw new DorisConnectorException("Incomplete Delta " + operation + " target scan for "
+                    + target.getPath());
         }
-        return files;
+        if (candidates == null) {
+            // For example, ON false folds the entire target side to a NULL locator. Grant no
+            // retirement rights: both BE and FE reject any old position against this empty set.
+            // The MERGE still uses its original snapshot and conflicts with every later version.
+            if (operation == WriteOperation.MERGE && writesData) {
+                return Map.of();
+            }
+            throw new DorisConnectorException("Missing Delta " + operation + " target scan for " + target.getPath());
+        }
+        return candidates;
+    }
+
+    synchronized Files beginFiles() {
+        ++pendingScans;
+        return new Files();
     }
 
     // Each invocation of planScan has private candidates. Publish them together only after
     // successful enumeration, so a cancelled scan cannot leave a partial target list.
     final class Files {
         private final Map<String, TDeltaLakeDeleteTargetFile> files = new HashMap<>();
+
+        private Files() {
+        }
 
         void add(Row row, TDeltaLakeFileDesc descriptor, String path, long size, Map<String, String> partitions) {
             String original = DeltaKernelCompat.originalFilePath(row);
@@ -193,7 +217,10 @@ final class DeltaLakeDeleteScan {
         }
 
         void finish(DeltaLakeMetadataDelete filter) {
-            complete(files, filter);
+            synchronized (DeltaLakeDeleteScan.this) {
+                complete(files, filter);
+                --pendingScans;
+            }
         }
     }
 

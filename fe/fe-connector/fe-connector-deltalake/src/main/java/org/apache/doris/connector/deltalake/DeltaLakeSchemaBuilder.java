@@ -114,6 +114,14 @@ final class DeltaLakeSchemaBuilder {
         return columns(snapshot, true, true, true);
     }
 
+    static List<ConnectorColumn> mergeColumns(Snapshot snapshot) {
+        // The MERGE projection asks for the write default of each omitted INSERT column.
+        // Delta tables with column defaults are gated separately. Required fields stay required.
+        return writeColumns(snapshot).stream()
+                .map(column -> column.isNullable() ? column.withDefaultValueSql("NULL") : column)
+                .toList();
+    }
+
     private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,
             boolean nullableStructFields) {
         List<ConnectorColumn> columns = new ArrayList<>();
