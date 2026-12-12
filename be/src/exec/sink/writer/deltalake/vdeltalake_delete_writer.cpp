@@ -22,16 +22,21 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 
 #include "core/block/materialize_block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "exec/common/endian.h"
+#include "exec/sink/sink_common.h"
 #include "exec/sink/writer/deletion_vector_writer.h"
 #include "exec/sink/writer/deltalake/vdeltalake_cow_writer.h"
 #include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
+#include "exec/sink/writer/deltalake/vdeltalake_table_writer.h"
 #include "format/parquet/parquet_thrift_util.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format/table/iceberg_delete_file_reader_helper.h"
@@ -44,8 +49,6 @@
 
 namespace doris {
 namespace {
-
-constexpr int8_t DELTA_DELETE_OPERATION = 2; // MergeOperation.DELETE_OPERATION_NUMBER
 
 // Delta Kernel's Base85Codec encodes the UUID as four big-endian, zero-padded base-85 words.
 std::string delta_encode_uuid(const boost::uuids::uuid& uuid) {
@@ -215,22 +218,37 @@ private:
 
 } // namespace
 
+VDeltaLakeDeleteWriter::VDeltaLakeDeleteWriter(std::shared_ptr<const TDeltaLakeTableSink> sink,
+                                               const VExprContextSPtrs& exprs)
+        : VDeltaLakeWriter(exprs), _sink(std::move(sink)) {}
+
+VDeltaLakeDeleteWriter::~VDeltaLakeDeleteWriter() = default;
+
+void VDeltaLakeDeleteWriter::_reset() {
+    _images.reset();
+    _reports.clear();
+    _positions.clear();
+}
+
 Status VDeltaLakeDeleteWriter::_open(RuntimeProfile* profile) {
-    const bool cow = _sink->write_mode == TDeltaLakeWriteMode::DELETE_COW;
-    if (!_sink->__isset.write_mode ||
-        (!cow && _sink->write_mode != TDeltaLakeWriteMode::DELETE_DV)) {
+    const auto mode = _sink->write_mode;
+    const bool merge =
+            mode == TDeltaLakeWriteMode::MERGE_DV || mode == TDeltaLakeWriteMode::MERGE_COW;
+    const bool cow =
+            mode == TDeltaLakeWriteMode::DELETE_COW || mode == TDeltaLakeWriteMode::MERGE_COW;
+    if (!_sink->__isset.write_mode || (!merge && !cow && mode != TDeltaLakeWriteMode::DELETE_DV)) {
         return Status::NotSupported("Unsupported Delta Lake DELETE mode {}",
                                     static_cast<int>(_sink->write_mode));
     }
     if (!_sink->__isset.delete_target_files || _sink->__isset.write_schema ||
         !_sink->__isset.file_type || _sink->output_path.empty() ||
-        _sink->original_output_path.empty() || _exprs.size() != 2 ||
+        _sink->original_output_path.empty() || (!merge && _exprs.size() != 2) ||
         (!cow && (!_sink->__isset.dv_random_prefix_length || _sink->dv_random_prefix_length < 0 ||
                   _sink->dv_random_prefix_length > 255)) ||
         (_sink->__isset.target_file_size_bytes && _sink->target_file_size_bytes <= 0)) {
         return Status::InvalidArgument("Invalid Delta Lake DELETE sink or target files");
     }
-    if (cow &&
+    if ((cow || merge) &&
         (!_sink->__isset.cow_write_schema || _sink->cow_write_schema.root_field.fields.empty() ||
          !_sink->__isset.cow_scan_params || !_sink->__isset.target_file_size_bytes ||
          !_sink->__isset.change_data_feed_enabled ||
@@ -246,20 +264,113 @@ Status VDeltaLakeDeleteWriter::_open(RuntimeProfile* profile) {
     _bitmap_bytes = ADD_COUNTER(profile, "DeletePositionBitmapBytes", TUnit::BYTES);
     _read_bytes = ADD_COUNTER(profile, "DeleteReadBytes", TUnit::BYTES);
     _close_time = ADD_TIMER(profile, "CloseTime");
+    if (merge) {
+        _updated = ADD_COUNTER(profile, "UpdatedRows", TUnit::UNIT);
+        _inserted = ADD_COUNTER(profile, "InsertedRows", TUnit::UNIT);
+        _images = std::make_unique<VDeltaLakeTableWriter>(
+                _sink, _exprs, VDeltaLakeTableWriter::ImageOutput {_reports, _closed_files});
+        RETURN_IF_ERROR(_images->open(_state, profile->create_child("DeltaNewRows")));
+    }
     return Status::OK();
 }
 
 Status VDeltaLakeDeleteWriter::_write(Block block) {
     RETURN_IF_CANCELLED(_state);
-    if (block.columns() != 2) {
-        return Status::InvalidArgument("Delta DELETE expects operation and row ID");
+    if (block.columns() != _exprs.size()) {
+        return Status::InvalidArgument("Delta row change expects {} columns, got {}", _exprs.size(),
+                                       block.columns());
     }
     materialize_block_inplace(block);
+    return _images ? _write_changes(block) : _record_positions(block);
+}
+
+Status VDeltaLakeDeleteWriter::_write_changes(Block& block) {
     const auto& operation = block.get_by_position(0).column;
     const auto& locator = block.get_by_position(1).column;
     const auto* ops = check_and_get_column<ColumnInt8>(remove_nullable(operation).get());
     const auto* ids = check_and_get_column<ColumnStruct>(remove_nullable(locator).get());
-    if (!ops || !ids || ids->tuple_size() != 2 || operation->has_null() || locator->has_null()) {
+    const auto* missing = check_and_get_column<ColumnNullable>(locator.get());
+    const bool tracking = _sink->__isset.materialized_row_id_column_name;
+    if (!ops || operation->has_null() || !ids || ids->tuple_size() != (tracking ? 3 : 2)) {
+        return Status::InvalidArgument("Invalid Delta merge operation or locator column");
+    }
+    const auto* stable = tracking ? check_and_get_column<ColumnInt64>(
+                                            remove_nullable(ids->get_column_ptr(2)).get())
+                                  : nullptr;
+    if (tracking && !stable) {
+        return Status::InvalidArgument("Delta stable row ID must be BIGINT");
+    }
+    const auto* null_ids =
+            tracking ? check_and_get_column<ColumnNullable>(&ids->get_column(2)) : nullptr;
+    const size_t rows = block.rows();
+    IColumn::Filter retire(rows, 0);
+    IColumn::Filter write(rows, 0);
+    auto updates = ColumnUInt8::create();
+    auto values = ColumnInt64::create();
+    auto nulls = ColumnUInt8::create();
+    size_t old_rows = 0;
+    int64_t inserts = 0;
+    for (size_t i = 0; i < rows; ++i) {
+        const int8_t op = ops->get_element(i);
+        const bool insert = op == kInsertOperation;
+        if ((!is_insert_op(op) && !is_delete_op(op)) ||
+            insert != (missing && missing->is_null_at(i))) {
+            return Status::InvalidArgument("Invalid Delta merge operation {} or row ID", op);
+        }
+        // An UPDATE is either one row or two halves produced by MergePartitioner.
+        // Only the delete half owns the old position. Never count the insert half twice.
+        if (is_delete_op(op)) {
+            retire[i] = 1;
+            ++old_rows;
+        }
+        if (is_insert_op(op)) {
+            write[i] = 1;
+            updates->insert_value(!insert);
+            inserts += insert;
+            if (tracking) {
+                if (!insert &&
+                    ((null_ids && null_ids->is_null_at(i)) || stable->get_element(i) < 0)) {
+                    return Status::DataQualityError("Delta update requires a stable row ID");
+                }
+                values->insert_value(insert ? 0 : stable->get_element(i));
+                nulls->insert_value(insert);
+            }
+        }
+    }
+    if (old_rows) {
+        Block old = block;
+        old.erase_tail(2);
+        if (old_rows != rows) {
+            Block::filter_block_internal(&old, retire);
+        }
+        RETURN_IF_ERROR(_record_positions(old));
+    }
+    if (updates->empty()) {
+        return Status::OK();
+    }
+    block.erase(1);
+    block.erase(0);
+    if (updates->size() != rows) {
+        Block::filter_block_internal(&block, write);
+    }
+    if (tracking) {
+        block.insert({ColumnNullable::create(std::move(values), std::move(nulls)),
+                      make_nullable(std::make_shared<DataTypeInt64>()),
+                      _sink->materialized_row_id_column_name});
+    }
+    block.insert({std::move(updates), std::make_shared<DataTypeUInt8>(), "__delta_update"});
+    COUNTER_UPDATE(_inserted, inserts);
+    return _images->write_prepared_block(block);
+}
+
+Status VDeltaLakeDeleteWriter::_record_positions(const Block& block) {
+    const auto& operation = block.get_by_position(0).column;
+    const auto& locator = block.get_by_position(1).column;
+    const auto* ops = check_and_get_column<ColumnInt8>(remove_nullable(operation).get());
+    const auto* ids = check_and_get_column<ColumnStruct>(remove_nullable(locator).get());
+    size_t width = _images && _sink->__isset.materialized_row_id_column_name ? 3 : 2;
+    if (!ops || !ids || ids->tuple_size() != width || operation->has_null() ||
+        locator->has_null()) {
         return Status::InvalidArgument("Invalid Delta DELETE operation or row ID column");
     }
     const auto& paths = ids->get_column_ptr(0);
@@ -270,11 +381,12 @@ Status VDeltaLakeDeleteWriter::_write(Block block) {
         return Status::InvalidArgument("Delta DELETE requires non-null file_path and row_position");
     }
     std::string_view last_path;
-    DeletionVector* bitmap = nullptr;
+    Positions* bitmap = nullptr;
     for (size_t i = 0; i < block.rows(); ++i) {
         auto path = files->get_data_at(i).to_string_view();
         int64_t position = rows->get_element(i);
-        if (ops->get_element(i) != DELTA_DELETE_OPERATION || position < 0 || path.empty()) {
+        const auto op = ops->get_element(i);
+        if ((!_images && op != kDeleteOperation) || position < 0 || path.empty()) {
             return Status::InvalidArgument("Invalid Delta DELETE operation {} or position {} in {}",
                                            ops->get_element(i), position, path);
         }
@@ -294,7 +406,17 @@ Status VDeltaLakeDeleteWriter::_write(Block block) {
             bitmap = &it->second;
             last_path = path;
         }
-        bitmap->add(static_cast<uint64_t>(position));
+        if (!bitmap->hits.addChecked(static_cast<uint64_t>(position)) && _images) {
+            return Status::InvalidArgument(
+                    "Multiple source rows matched the same Delta target row at {}:{}", path,
+                    position);
+        }
+        if (op == kUpdateOperation || op == kUpdateDeleteOperation) {
+            ++bitmap->updates;
+            if (_sink->change_data_feed_enabled) {
+                bitmap->preimages.add(static_cast<uint64_t>(position));
+            }
+        }
     }
     return Status::OK();
 }
@@ -309,13 +431,17 @@ Status VDeltaLakeDeleteWriter::_frame_size(size_t bitmap_size, size_t* bytes) {
 
 Status VDeltaLakeDeleteWriter::_finish_writes() {
     SCOPED_TIMER(_close_time);
+    if (_images) {
+        RETURN_IF_ERROR(_images->close(Status::OK()));
+    }
     auto params = build_iceberg_delete_scan_range_params(_sink->hadoop_config, _sink->file_type,
                                                          _sink->broker_addresses);
     IcebergDeleteFileIOContext context(_state);
-    DorisVector<TDeltaLakeCommitData> reports;
-    DeltaVectorPack pack(*_sink, _state, reports, _closed_files);
+    DeltaVectorPack pack(*_sink, _state, _reports, _closed_files);
     std::optional<VDeltaLakeCowWriter> cow;
-    if (_sink->write_mode == TDeltaLakeWriteMode::DELETE_COW) {
+    const bool rewrite = _sink->write_mode == TDeltaLakeWriteMode::DELETE_COW ||
+                         _sink->write_mode == TDeltaLakeWriteMode::MERGE_COW;
+    if (rewrite || _sink->change_data_feed_enabled) {
         // Copy the table schema and mapping, never the locator scan's filters, slots, or limits.
         const auto& scan = _sink->cow_scan_params;
         params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
@@ -328,7 +454,7 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         }
         cow.emplace(VDeltaLakeCowWriter {*_sink, _state, _profile->create_child("DeltaRewriteScan"),
                                          params, std::make_shared<io::IOContext>(context.io_ctx),
-                                         reports, _closed_files});
+                                         _reports, _closed_files});
     }
     // A small hit set can merge into a much larger old vector. Release the merged
     // bitmap as soon as its frame has been written, before opening the next one.
@@ -336,7 +462,8 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         RETURN_IF_CANCELLED(_state);
         auto current = _positions.extract(_positions.begin());
         const auto& path = current.key();
-        auto& hits = current.mapped();
+        auto& positions = current.mapped();
+        auto& hits = positions.hits;
         const auto& source = _sink->delete_target_files.at(path);
         int64_t count = 0;
         RETURN_IF_ERROR(delta_physical_rows(source, params, _profile, &context.io_ctx, &count));
@@ -345,13 +472,19 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
                                             path);
         }
         COUNTER_UPDATE(_bitmap_bytes, hits.getSizeInBytes());
+        if (!positions.preimages.isEmpty()) {
+            COUNTER_UPDATE(_bitmap_bytes, positions.preimages.getSizeInBytes());
+        }
         auto affected = static_cast<int64_t>(hits.cardinality());
+        const auto updates = positions.updates;
+        const auto deletes = affected - updates;
         std::shared_ptr<DeletionVector> new_deletes;
+        if (_sink->change_data_feed_enabled && deletes > 0 &&
+            (updates > 0 || source.__isset.existing_deletion_vector)) {
+            // Save exactly the new deletes before unioning the previous DV.
+            new_deletes = std::make_shared<DeletionVector>(hits - positions.preimages);
+        }
         if (source.__isset.existing_deletion_vector) {
-            if (cow && _sink->change_data_feed_enabled) {
-                // Never send already deleted rows to the change feed.
-                new_deletes = std::make_shared<DeletionVector>(hits);
-            }
             DeletionVector previous;
             RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
                                               _profile, &context.io_ctx, &previous));
@@ -370,35 +503,46 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         report.__set_referenced_data_file_path(path);
         report.__set_source_num_records(count);
         report.__set_affected_rows(affected);
+        if (_images) {
+            report.__set_updated_rows(updates);
+            COUNTER_UPDATE(_updated, updates);
+        }
         const int64_t survivors = count - static_cast<int64_t>(hits.cardinality());
-        if (cow || survivors == 0) {
+        if (rewrite || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
-            if (cow && (survivors > 0 || _sink->change_data_feed_enabled)) {
-                auto merged = std::make_shared<DeletionVector>(std::move(hits));
-                if (survivors > 0) {
-                    RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, false));
-                }
-                if (_sink->change_data_feed_enabled) {
-                    // Explicit CDC suppresses inference for the entire commit, including full removals.
-                    RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged,
-                                                 affected, true));
-                }
-            }
         } else {
             hits.runOptimize();
             size_t frame_size = 0;
             RETURN_IF_ERROR(_frame_size(hits.getSizeInBytes(true), &frame_size));
             RETURN_IF_ERROR(pack.append(hits, frame_size, &report));
         }
-        reports.emplace_back(std::move(report));
-        COUNTER_UPDATE(_rows, affected);
+        if (cow) {
+            using Image = VDeltaLakeCowWriter::Image;
+            auto merged = std::make_shared<DeletionVector>(std::move(hits));
+            if (rewrite && survivors > 0) {
+                RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, Image::SURVIVOR));
+            }
+            if (_sink->change_data_feed_enabled && updates > 0) {
+                auto before = std::make_shared<DeletionVector>(std::move(positions.preimages));
+                RETURN_IF_ERROR(
+                        cow->rewrite(source, std::move(before), updates, Image::UPDATE_PREIMAGE));
+            }
+            if (_sink->change_data_feed_enabled && deletes > 0) {
+                // With no prior DV or updates, the exclusion bitmap also selects exactly
+                // the newly deleted rows. Share it across the two reads.
+                RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged, deletes,
+                                             Image::DELETE_ROW));
+            }
+        }
+        _reports.emplace_back(std::move(report));
+        COUNTER_UPDATE(_rows, deletes);
     }
     RETURN_IF_ERROR(pack.finish());
     COUNTER_UPDATE(_files, pack.files);
     COUNTER_UPDATE(_bytes, pack.bytes);
     COUNTER_UPDATE(_read_bytes, context.file_reader_stats.read_bytes);
     RETURN_IF_CANCELLED(_state);
-    for (auto& entry : reports) {
+    for (auto& entry : _reports) {
         if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_DATA_FILE ||
             entry.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
             COUNTER_UPDATE(_files, 1);
