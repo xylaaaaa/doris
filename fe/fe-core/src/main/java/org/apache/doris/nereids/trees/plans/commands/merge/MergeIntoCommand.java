@@ -169,11 +169,17 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         List<String> qualifiedTableName = RelationUtil.getQualifierName(ctx, targetNameParts);
         TableIf table = RelationUtil.getTable(qualifiedTableName, ctx.getEnv(), Optional.empty());
         // Reject unsupported syntax before the OLAP or changelog paths can drop the extra actions.
-        if (!clauses.getNotMatchedBySource().isEmpty() && (!(table instanceof PluginDrivenExternalTable)
-                || ((PluginDrivenExternalTable) table).getConnectorRowChangeStyle()
-                        != ConnectorRowChangeStyle.POSITION_DELETE
-                || !((PluginDrivenExternalTable) table).supportsMergeNotMatchedBySource())) {
-            throw new AnalysisException("Target does not support WHEN NOT MATCHED BY SOURCE");
+        if (clauses.requiresSourceSchema() || !clauses.getNotMatchedBySource().isEmpty()) {
+            boolean positions = table instanceof PluginDrivenExternalTable
+                    && ((PluginDrivenExternalTable) table).getConnectorRowChangeStyle()
+                            == ConnectorRowChangeStyle.POSITION_DELETE;
+            if (!clauses.getNotMatchedBySource().isEmpty()
+                    && (!positions || !((PluginDrivenExternalTable) table).supportsMergeNotMatchedBySource())) {
+                throw new AnalysisException("Target does not support WHEN NOT MATCHED BY SOURCE");
+            }
+            if (!positions) {
+                throw new AnalysisException("Target does not support MERGE schema evolution or star actions");
+            }
         }
         return table;
     }

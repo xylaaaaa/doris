@@ -1573,7 +1573,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 cte = Optional.ofNullable(withCte(source, ctx.cteContext));
             }
             return withExplain(new MergeIntoCommand(targetNameParts, targetAlias, cte,
-                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource)),
+                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource,
+                            ctx.EVOLUTION() != null)),
                     ctx.explainContext);
         });
     }
@@ -1584,6 +1585,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             Optional<Expression> casePredicate = Optional.ofNullable(
                     ctx.casePredicate != null ? typedVisit(ctx.casePredicate) : null);
             boolean isDelete = ctx.DELETE() != null;
+            if (ctx.ASTERISK() != null) {
+                if (ctx.SOURCE() != null) {
+                    throw new ParseException("UPDATE SET * requires a matching source row", ctx);
+                }
+                return MergeMatchedClause.updateAll(casePredicate);
+            }
             List<EqualTo> updateAssignments = isDelete ? ImmutableList.of() :
                     visitUpdateAssignmentSeq(ctx.updateAssignmentSeq());
             return new MergeMatchedClause(casePredicate, updateAssignments, isDelete);
@@ -1595,6 +1602,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ParserUtils.withOrigin(ctx, () -> {
             Optional<Expression> casePredicate = Optional.ofNullable(
                     ctx.casePredicate != null ? typedVisit(ctx.casePredicate) : null);
+            if (ctx.ASTERISK() != null) {
+                return MergeNotMatchedClause.insertAll(casePredicate);
+            }
             List<String> cols = ctx.cols != null ? visitIdentifierList(ctx.cols) : ImmutableList.of();
             List<NamedExpression> row = visitRowConstructor(ctx.rowConstructor());
             return new MergeNotMatchedClause(casePredicate, cols, row);

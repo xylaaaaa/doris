@@ -245,8 +245,9 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
-     * Bind an explicitly evolving MERGE against the statement's pinned target. The source columns
-     * describe direct same-name assignments eligible for evolution, in source order. Return the
+     * Bind a MERGE that needs the source schema against the statement's pinned target. The source
+     * columns describe same-name assignments eligible for explicit evolution, in source order.
+     * A plain star action supplies an empty list and must leave the schema unchanged. Return the
      * complete output schema in write order and retain any changes for the same data transaction.
      * Planning, including EXPLAIN, must not publish metadata. An empty result means unsupported.
      */
