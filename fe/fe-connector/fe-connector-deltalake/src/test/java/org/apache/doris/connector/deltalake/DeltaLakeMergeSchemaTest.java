@@ -20,7 +20,9 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
@@ -43,6 +45,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -167,6 +171,54 @@ class DeltaLakeMergeSchemaTest extends DeltaLakeWriteTestBase {
                 () -> plan(base, source("new", "INT"), source("NEW", "BIGINT")));
         Assertions.assertThrows(DorisConnectorException.class, () -> plan(base, source("wall", "DATETIMEV2")));
         Assertions.assertEquals(0, latest().getVersion());
+    }
+
+    @Test
+    void metadataOnlyMergeRequiresTheExactSchemaToRecover() throws Exception {
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
+                Map.of("delta.columnMapping.mode", "name", "delta.enableTypeWidening", "true"), null);
+        var base = latest();
+        var evolution = plan(base, source("id", "BIGINT"), source("extra", "INT")).orElseThrow();
+        var schema = DeltaLakeWriteSchema.from(base, evolution);
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, Map.of(), 0,
+                schema, false, WriteOperation.MERGE, false);
+        var change = DeltaKernelCompat.rowChanges(runtime.engine, base, reports, Map.of(), Map.of(),
+                input -> input, () -> false);
+        var probe = DeltaKernelCompat.commitProbe(null, change, Set.of());
+        var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
+        txn.beginRowChange(withCommitter(base, (engine, actions, metadata) -> {
+            base.getCommitter().commit(engine, actions, metadata);
+            throw unknown(metadata.getVersion());
+        }), null, new DeltaLakeUnityCatalog.WriteStorage(runtime.engine, runtime.fileIO(), Map.of()), null,
+                DeltaLakeStatementScope.ReadFence.NONE, reports, invalidations::incrementAndGet);
+        txn.commit();
+        txn.commit();
+        Assertions.assertEquals(1, latest().getVersion());
+        Assertions.assertEquals(0, txn.getUpdateCnt());
+        Assertions.assertEquals(evolution.schema(), latest().getSchema());
+        Assertions.assertTrue(actions(1, "add").isEmpty());
+        Assertions.assertTrue(actions(1, "remove").isEmpty());
+        var info = actions(1, "commitInfo").get(0);
+        Assertions.assertEquals("MERGE", info.get("operation").asText());
+        Assertions.assertEquals(0, info.get("readVersion").asLong());
+        String header = JSON.writeValueAsString(Map.of("commitInfo", info)) + "\n";
+        for (String variant : List.of("complete", "missing", "old", "wrongMaxId")) {
+            ObjectNode metadata = (ObjectNode) actions(1, "metaData").get(0);
+            if (variant.equals("old")) {
+                metadata.put("schemaString", base.getSchema().toJson());
+            }
+            if (variant.equals("wrongMaxId")) {
+                ((ObjectNode) metadata.get("configuration")).put(MAX_ID, "1");
+            }
+            Path path = Files.writeString(warehouse.resolve(variant + ".json"), header
+                    + (variant.equals("missing") ? "" : JSON.writeValueAsString(Map.of("metaData", metadata))));
+            String id = DeltaKernelCompat.tableId(base);
+            var receipt = new DeltaLakeCommitReceipt((engine, version) -> new DeltaLakeCommitReceipt.Located(
+                    runtime.fileIO().getFileStatus(path.toString()), id), probe);
+            var outcome = receipt.verify(runtime.engine, 1, info.get("txnId").asText(), id);
+            Assertions.assertEquals(variant.equals("complete") ? DeltaLakeCommitReceipt.Verdict.OWN
+                    : DeltaLakeCommitReceipt.Verdict.UNKNOWN, outcome.verdict(), variant);
+        }
     }
 
     @Test

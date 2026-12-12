@@ -100,6 +100,20 @@ final class DeltaLakeMergeSchema {
         return new StructType(fields);
     }
 
+    static void verifyOutput(StructType schema, List<ConnectorColumn> bound) {
+        if (schema.length() != bound.size()) {
+            throw new DorisConnectorException("Delta MERGE output column count changed after evolution");
+        }
+        for (int i = 0; i < schema.length(); i++) {
+            StructField field = schema.at(i);
+            ConnectorColumn column = bound.get(i);
+            if (!field.getName().equalsIgnoreCase(column.getName())
+                    || !sameShape(field.getDataType(), DeltaLakeTypeMapping.toDeltaType(column.getType()))) {
+                throw new DorisConnectorException("Delta MERGE output differs from evolved column " + field.getName());
+            }
+        }
+    }
+
     private static boolean sameShape(DataType left, DataType right) {
         // StructType.equivalent ignores names. Positional casts between renamed or reordered
         // children could silently swap data. Compare logical names and types without mapping IDs.

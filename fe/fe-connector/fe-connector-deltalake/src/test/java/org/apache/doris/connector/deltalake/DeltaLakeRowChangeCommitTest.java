@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
@@ -65,8 +67,14 @@ class DeltaLakeRowChangeCommitTest extends DeltaLakeWriteTestBase {
     }
 
     private DeltaLakeConnectorTransaction begin(Snapshot snapshot, WriteOperation operation) {
+        return begin(snapshot, operation, null);
+    }
+
+    private DeltaLakeConnectorTransaction begin(Snapshot snapshot, WriteOperation operation,
+            DeltaKernelCompat.MergeEvolution evolution) {
         var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, candidates, 0,
-                DeltaLakeWriteSchema.from(base), DeltaKernelCompat.changeDataFeedEnabled(base), operation, false);
+                DeltaLakeWriteSchema.from(base, evolution), DeltaKernelCompat.changeDataFeedEnabled(base),
+                operation, false);
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
         txn.beginRowChange(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
                 runtime.engine, runtime.fileIO(), Map.of()), null, DeltaLakeStatementScope.ReadFence.NONE,
@@ -155,6 +163,55 @@ class DeltaLakeRowChangeCommitTest extends DeltaLakeWriteTestBase {
         } else {
             Assertions.assertEquals("1", metrics.get("numUpdatedRows").asText());
         }
+    }
+
+    @Test
+    void metadataImagesAndRowsCommitTogetherAndRecoverOneLostConfirmation() throws Exception {
+        prepare(true);
+        var evolution = DeltaKernelCompat.planMergeEvolution(runtime.engine, base, DeltaLakeCatalogType.FILESYSTEM,
+                List.of(new ConnectorColumn("extra", ConnectorType.of("STRING"), "", false, null))).orElseThrow();
+        var calls = new AtomicInteger();
+        var txn = begin(withCommitter(base, (engine, actions, metadata) -> {
+            calls.incrementAndGet();
+            base.getCommitter().commit(engine, actions, metadata);
+            throw new CommitFailedException(true, true, "lost confirmation");
+        }), WriteOperation.MERGE, evolution);
+        txn.addCommitData(serialize(retire(1)));
+        txn.addCommitData(serialize(image("new", false, 1)));
+        txn.addCommitData(serialize(image("new", true, 1)));
+        txn.addCommitData(serialize(image("old", true, 1).setReferencedDataFilePath(SOURCE)));
+        Assertions.assertEquals(1, latest().getVersion());
+        txn.commit();
+        txn.commit();
+        txn.rollback();
+        Assertions.assertEquals(1, calls.get());
+        Assertions.assertEquals(1, txn.getUpdateCnt());
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertEquals(evolution.schema(), latest().getSchema());
+        Assertions.assertEquals(1, actions(2, "metaData").size());
+        Assertions.assertEquals(1, actions(2, "remove").size());
+        Assertions.assertEquals(1, actions(2, "add").size());
+        Assertions.assertEquals(2, actions(2, "cdc").size());
+        Assertions.assertEquals("MERGE", actions(2, "commitInfo").get(0).get("operation").asText());
+        Assertions.assertTrue(Files.isRegularFile(table.resolve(SOURCE)));
+    }
+
+    @Test
+    void schemaCompetitionCleansAnUnpublishedImageAndNeverAltersTheWinner() throws Exception {
+        prepare(false);
+        var evolution = DeltaKernelCompat.planMergeEvolution(runtime.engine, base, DeltaLakeCatalogType.FILESYSTEM,
+                List.of(new ConnectorColumn("lost", ConnectorType.of("INT"), "", true, null))).orElseThrow();
+        var txn = begin(base, WriteOperation.MERGE, evolution);
+        var pending = image("p", false, 0);
+        txn.addCommitData(serialize(pending));
+        DeltaKernelCompat.updateSchema(runtime.engine, location, DeltaKernelCompat.tableId(base),
+                snapshot -> snapshot.getSchema().add("winner", StringType.STRING));
+        var failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertTrue(failure.getMessage().contains("MERGE conflicts"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(path(pending)));
+        Assertions.assertEquals(List.of("id", "p", "winner"), latest().getSchema().fieldNames());
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertTrue(Files.isRegularFile(table.resolve(SOURCE)));
     }
 
     @Test

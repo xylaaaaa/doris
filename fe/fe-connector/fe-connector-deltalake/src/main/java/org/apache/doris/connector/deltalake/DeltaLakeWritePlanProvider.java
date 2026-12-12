@@ -196,9 +196,26 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
         if (scan != null && scan.operation() == WriteOperation.MERGE && scan.owns(session, table)) {
-            return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(snapshot));
+            return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(snapshot.getSchema()));
         }
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
+    }
+
+    @Override
+    public Optional<List<ConnectorColumn>> getEvolvedMergeColumns(ConnectorSession session,
+            ConnectorTableHandle handle, List<ConnectorColumn> sourceColumns) {
+        var table = (DeltaLakeTableHandle) handle;
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan == null || scan.operation() != WriteOperation.MERGE) {
+            throw new DorisConnectorException("Missing Delta MERGE target for schema evolution");
+        }
+        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
+        scan.verify(session, table, base.getVersion());
+        var evolution = scan.bindEvolution(sourceColumns, () -> runtime.execute(() ->
+                DeltaKernelCompat.planMergeEvolution(runtime.engine(table.reference()), base,
+                        runtime.properties.getCatalogType(), sourceColumns)));
+        return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(evolution.map(DeltaKernelCompat.MergeEvolution::schema)
+                .orElseGet(base::getSchema)));
     }
 
     @Override
@@ -268,7 +285,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = configureFiles(base, sink);
+        DeltaLakeWriteSchema binding = configureFiles(base, sink, null);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -282,8 +299,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
-    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink,
+            DeltaKernelCompat.MergeEvolution evolution) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base, evolution);
         binding.configure(sink);
         sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
                 .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
@@ -345,15 +363,20 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                     }
                 }
             }
-            rewrite = configureFiles(base, sink);
+            var evolution = scan.evolution().orElse(null);
+            if (evolution != null) {
+                DeltaLakeMergeSchema.verifyOutput(evolution.schema(), handle.getBoundTargetColumns());
+            }
+            rewrite = configureFiles(base, sink, evolution);
             // A legacy worker cannot interpret the row locator as an append, even with stale capabilities.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();
             var params = new TFileScanRangeParams();
             if (DeltaKernelCompat.hasColumnMapping(base)) {
                 params.setCurrentSchemaId(DeltaLakeSchemaBuilder.TABLE_SCHEMA_ID);
-                params.setHistorySchemaInfo(List.of(DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), false),
-                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), true)));
+                params.setHistorySchemaInfo(List.of(
+                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), false),
+                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), true)));
             }
             sink.setCowScanParams(params).setChangeDataFeedEnabled(cdf);
         }

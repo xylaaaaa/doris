@@ -105,7 +105,9 @@ final class DeltaLakeCommitReceipt {
                     .add("deletionVector", DeltaKernelCompat.deletionVectorSchema())
                     .add("dataChange", BooleanType.BOOLEAN))
             .add("commitInfo", new StructType().add("txnId", StringType.STRING))
-            .add("metaData", new StructType().add("id", StringType.STRING))
+            .add("metaData", new StructType().add("id", StringType.STRING)
+                    .add("schemaString", StringType.STRING)
+                    .add("configuration", new MapType(StringType.STRING, StringType.STRING, true)))
             .add("cdc", new StructType().add("path", StringType.STRING).add("size", LongType.LONG)
                     .add("partitionValues", new MapType(StringType.STRING, StringType.STRING, true))
                     .add("dataChange", BooleanType.BOOLEAN));
@@ -127,6 +129,8 @@ final class DeltaLakeCommitReceipt {
             Set<LogicalFile> pending = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedRemovals();
             Set<LogicalFile> additions = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedAdditions();
             Set<ChangeFile> changes = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedChanges();
+            var evolution = probe.rowChanges() == null ? null : probe.rowChanges().evolution;
+            boolean schemaMatched = evolution == null;
             boolean unexpected = false;
             String loggedTxnId = null;
             String metadataId = null;
@@ -157,6 +161,10 @@ final class DeltaLakeCommitReceipt {
                                 Row metadata = row.getStruct(3);
                                 if (!metadata.isNullAt(0)) {
                                     metadataId = metadata.getString(0);
+                                }
+                                if (evolution != null && !metadata.isNullAt(1) && !metadata.isNullAt(2)) {
+                                    schemaMatched = evolution.matchesMetadata(metadata.getString(1),
+                                            DeltaKernelCompat.stringMap(metadata.getMap(2)));
                                 }
                             }
                             if (probe.rowChanges() != null && !row.isNullAt(4)) {
@@ -227,7 +235,8 @@ final class DeltaLakeCommitReceipt {
             if (txnId.equals(loggedTxnId)) {
                 if (!expectedTableId.equals(located.tableId()) || probe.create() && !expectedTableId.equals(metadataId)
                         || probe.addPath() != null && !addMatched || probe.removePath() != null && !removeMatched
-                        || unexpected || !pending.isEmpty() || !additions.isEmpty() || !changes.isEmpty()) {
+                        || !schemaMatched || unexpected || !pending.isEmpty() || !additions.isEmpty()
+                        || !changes.isEmpty()) {
                     return Result.unknown("Delta transaction identity matched but its content did not");
                 }
                 return new Result(Verdict.OWN, null);
