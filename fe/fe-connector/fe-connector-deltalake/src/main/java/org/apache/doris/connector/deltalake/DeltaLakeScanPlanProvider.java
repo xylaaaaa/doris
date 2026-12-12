@@ -32,7 +32,6 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TDeltaLakeColumnMappingMode;
-import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 import org.apache.doris.thrift.TDeltaLakeFileDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -374,11 +373,11 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeDeleteScan target) {
         DeltaLakeScanMetrics metrics = newScanMetrics(session, handle, snapshot);
         try {
-            Map<String, TDeltaLakeDeleteTargetFile> files = target == null ? null : new HashMap<>();
+            DeltaLakeDeleteScan.Files files = target == null ? null : target.new Files();
             List<ConnectorScanRange> ranges = planRanges(session, request, handle, snapshot, metrics, files);
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
-            if (target != null) {
-                target.complete(files, request.getFilter().map(expression -> new DeltaLakeMetadataDelete(
+            if (files != null) {
+                files.finish(request.getFilter().map(expression -> new DeltaLakeMetadataDelete(
                         snapshot, DeltaLakePartitionValues.sessionZone(session), expression)).orElse(null));
             }
             metrics.complete();
@@ -392,7 +391,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     private List<ConnectorScanRange> planRanges(ConnectorSession session, ConnectorScanRequest request,
             DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeScanMetrics metrics,
-            Map<String, TDeltaLakeDeleteTargetFile> targets) throws IOException {
+            DeltaLakeDeleteScan.Files targets) throws IOException {
         if (request.isPartitionsPrunedToEmpty()) {
             return Collections.emptyList();
         }
@@ -441,7 +440,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     private DeltaLakeScanRange fileRange(Row row, DeltaLakeTableHandle handle,
             Map<String, String> partitions, long targetSize, FileSchema fileSchema,
-            Map<String, TDeltaLakeDeleteTargetFile> targets) {
+            DeltaLakeDeleteScan.Files targets) {
         FileStatus file = DeltaKernelCompat.fileStatus(row);
         if (file.getSize() <= 0) {
             throw new DorisConnectorException("Invalid Delta Parquet file size for " + file.getPath());
@@ -458,12 +457,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             descriptor.setDeletionVector(dv);
         });
         if (targets != null) {
-            String original = DeltaKernelCompat.originalFilePath(row);
-            descriptor.setOriginalFilePath(original);
-            var target = DeltaLakeDeleteScan.describe(row, descriptor, path, file.getSize(), partitions);
-            if (targets.putIfAbsent(original, target) != null) {
-                throw new DorisConnectorException("Multiple active Delta files at " + original);
-            }
+            targets.add(row, descriptor, path, file.getSize(), partitions);
         }
         return new DeltaLakeScanRange(path, 0, file.getSize(), file.getSize(), file.getModificationTime(),
                 targetSize, partitions, descriptor, fileSchema.varbinaryPartitions());

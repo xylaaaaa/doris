@@ -591,14 +591,22 @@ final class DeltaKernelCompat {
         return TableConfig.ROW_TRACKING_ENABLED.fromMetadata(base.getMetadata());
     }
 
-    static void configureRowTracking(Snapshot base, TDeltaLakeTableSink sink) {
+    record RowTrackingColumns(String id, String version) {
+    }
+
+    static RowTrackingColumns rowTrackingColumns(Snapshot base) {
         Map<String, String> config = base.getMetadata().getConfiguration();
         String id = MaterializedRowTrackingColumn.MATERIALIZED_ROW_ID.getPhysicalColumnName(config);
         String version = MaterializedRowTrackingColumn.MATERIALIZED_ROW_COMMIT_VERSION.getPhysicalColumnName(config);
         if (id.isBlank() || version.isBlank() || id.equalsIgnoreCase(version)) {
             throw new DorisConnectorException("Invalid Delta materialized row tracking column names");
         }
-        sink.setMaterializedRowIdColumnName(id).setMaterializedRowCommitVersionColumnName(version);
+        return new RowTrackingColumns(id, version);
+    }
+
+    static void configureRowTracking(Snapshot base, TDeltaLakeTableSink sink) {
+        RowTrackingColumns columns = rowTrackingColumns(base);
+        sink.setMaterializedRowIdColumnName(columns.id()).setMaterializedRowCommitVersionColumnName(columns.version());
     }
 
     static int vectorPrefixLength(Snapshot base) {

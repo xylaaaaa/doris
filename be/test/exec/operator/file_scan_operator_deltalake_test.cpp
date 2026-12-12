@@ -38,7 +38,7 @@ TEST(FileScanOperatorDeltaLakeTest, DispatchesNativeReaderRegardlessOfDeprecated
         FileScannerV2 scanner(&state, &profile, nullptr);
         scanner._params = &params;
         TTableFormatFileDesc table;
-        for (const auto* name : {"deltalake", "deltalake_delete"}) {
+        for (const auto* name : {"deltalake", "deltalake_delete", "deltalake_merge"}) {
             table.__set_table_format_type(name);
             TFileRangeDesc range;
             range.__set_table_format_params(table);
@@ -59,6 +59,10 @@ TEST(FileScanOperatorDeltaLakeTest, MissingSnapshotFilesFailEvenWhenDirectoryRea
     EXPECT_FALSE(can_ignore_not_found_file(range, false));
     range.table_format_params.__set_table_format_type("deltalake_delete");
     EXPECT_FALSE(can_ignore_not_found_file(range, true));
+    range.table_format_params.__set_table_format_type("deltalake_merge");
+    EXPECT_FALSE(can_ignore_not_found_file(range, true));
+    range.table_format_params.__set_table_format_type("hive");
+    EXPECT_TRUE(can_ignore_not_found_file(range, true));
 }
 
 } // namespace doris

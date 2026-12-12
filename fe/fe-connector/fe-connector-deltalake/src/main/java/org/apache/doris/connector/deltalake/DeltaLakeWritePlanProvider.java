@@ -88,7 +88,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
         DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
-        return scan != null && scan.owns(session, table) ? List.of(DeltaLakeDeleteScan.COLUMN) : List.of();
+        return scan != null && scan.owns(session, table) ? List.of(scan.locatorColumn()) : List.of();
     }
 
     @Override

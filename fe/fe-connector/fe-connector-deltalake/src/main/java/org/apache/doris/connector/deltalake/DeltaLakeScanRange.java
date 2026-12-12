@@ -167,6 +167,11 @@ final class DeltaLakeScanRange implements ConnectorScanRange {
 
     @Override
     public String getTableFormatType() {
+        // M4 asserts a two-field locator. A distinct format lets even a stale worker
+        // reject a tracked target before it tries to materialize its third field.
+        if (descriptor.isSetBaseRowId()) {
+            return "deltalake_merge";
+        }
         if (descriptor.isSetOriginalFilePath()) {
             return "deltalake_delete";
         }

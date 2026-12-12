@@ -31,6 +31,8 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.Collections;
 import java.util.List;
@@ -131,6 +133,77 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             Assertions.assertEquals(2, file.getExistingDeletionVector().getCardinality());
             Assertions.assertTrue(file.getExistingDeletionVector().getPath().endsWith(
                     "deletion_vector_082f9e5a-d2cf-4fb8-bd54-dfb442c1fca5.bin"));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"DELETE", "UPDATE", "MERGE"})
+    void onlyChangesThatCanWritePostimagesNeedStableIds(WriteOperation operation) throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
+                Map.of("delta.enableRowTracking", "true"), null);
+        long baseId = 1L << 40;
+        log(1, Map.of("add", Map.of("path", "data.parquet", "size", 25, "modificationTime", 1L,
+                        "dataChange", true, "partitionValues", Map.of(), "baseRowId", baseId,
+                        "defaultRowCommitVersion", 1L, "stats", "{\"numRecords\":10}")),
+                Map.of("domainMetadata", Map.of("domain", "delta.rowTracking", "removed", false,
+                        "configuration", "{\"rowIdHighWaterMark\":" + (baseId + 9) + "}")));
+        var session = new TestingConnectorSession("a-b", Map.of("file_split_size", "10"));
+        var base = latest();
+        var handle = new DeltaLakeTableHandle("db", "t", base);
+        var scan = DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, operation);
+        try (var c = connector()) {
+            boolean tracked = operation != WriteOperation.DELETE;
+            var locator = c.getWritePlanProvider().getSyntheticWriteColumns(session, handle).get(0);
+            Assertions.assertEquals(tracked ? List.of("file_path", "row_position", "row_id")
+                    : List.of("file_path", "row_position"), locator.getType().getFieldNames());
+            var provider = c.getScanPlanProvider(handle);
+            var ranges = provider.planScan(session, ConnectorScanRequest.builder(handle,
+                    List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build());
+            Assertions.assertEquals(3, ranges.size());
+            for (var split : ranges) {
+                var format = new TTableFormatFileDesc();
+                split.populateRangeParams(format, new TFileRangeDesc());
+                var file = format.getDeltalakeParams();
+                Assertions.assertEquals(tracked ? "deltalake_merge" : "deltalake_delete",
+                        split.getTableFormatType());
+                Assertions.assertEquals(tracked, file.isSetBaseRowId());
+                Assertions.assertEquals(tracked, file.isSetMaterializedRowIdColumnName());
+                if (tracked) {
+                    Assertions.assertEquals(baseId, file.getBaseRowId());
+                    String name = base.getTableProperties().get("delta.rowTracking.materializedRowIdColumnName");
+                    Assertions.assertEquals(name, file.getMaterializedRowIdColumnName());
+                }
+            }
+            Assertions.assertEquals(1, scan.candidates().size());
+            var source = provider.planScan(session, ConnectorScanRequest.builder(handle, List.of()).build());
+            Assertions.assertEquals("deltalake", source.get(0).getTableFormatType());
+            Assertions.assertTrue(scan.hasAdditionalRead());
+            var other = tracked ? WriteOperation.DELETE : WriteOperation.UPDATE;
+            Assertions.assertThrows(DorisConnectorException.class, () ->
+                    DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, other));
+        }
+    }
+
+    @Test
+    void trackedUpdateCannotUseAnUnassignedRowRange() throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
+                Map.of("delta.enableRowTracking", "true"), null);
+        log(1, Map.of("add", Map.of("path", "missing.parquet", "size", 10, "partitionValues", Map.of(),
+                "modificationTime", 1L, "dataChange", true, "stats", "{\"numRecords\":1}")));
+        var session = new TestingConnectorSession("a-b");
+        var base = latest();
+        var handle = new DeltaLakeTableHandle("db", "t", base);
+        var scan = DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, WriteOperation.UPDATE);
+        try (var c = connector()) {
+            var request = ConnectorScanRequest.builder(handle, List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build();
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> c.getScanPlanProvider(handle).planScan(session, request));
+            Assertions.assertTrue(error.getMessage().contains("missing.parquet"), error.getMessage());
+            Assertions.assertThrows(DorisConnectorException.class, scan::candidates);
         }
     }
 
