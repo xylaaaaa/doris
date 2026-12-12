@@ -320,8 +320,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(), storage.backendProperties());
         var txn = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
                 .orElseThrow(() -> new DorisConnectorException("Delta Lake DELETE requires a bound transaction"));
-        txn.beginRowDelete(base, table, storage, scan, DeltaLakeStatementScope.readFence(session, table, runtime),
-                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets,
+        txn.beginRowChange(base, table, storage, scan, DeltaLakeStatementScope.readFence(session, table, runtime),
+                new DeltaLakeRowChangeReports(base.getPath(), session.getQueryId(), targets,
                         sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled()),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
