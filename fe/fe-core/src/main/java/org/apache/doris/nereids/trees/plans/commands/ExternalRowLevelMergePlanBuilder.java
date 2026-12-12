@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeClauses;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeNotMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
@@ -67,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Position-delete MERGE INTO plan synthesizer, invoked via PositionDeleteRowLevelDmlTransform.synthesize
@@ -83,6 +85,7 @@ public class ExternalRowLevelMergePlanBuilder {
     private final Expression onClause;
     private final List<MergeMatchedClause> matchedClauses;
     private final List<MergeNotMatchedClause> notMatchedClauses;
+    private final List<MergeMatchedClause> notMatchedBySource;
 
     /**
      * constructor.
@@ -90,6 +93,12 @@ public class ExternalRowLevelMergePlanBuilder {
     public ExternalRowLevelMergePlanBuilder(List<String> targetNameParts, Optional<String> targetAlias,
             Optional<LogicalPlan> cte, LogicalPlan source, Expression onClause,
             List<MergeMatchedClause> matchedClauses, List<MergeNotMatchedClause> notMatchedClauses) {
+        this(targetNameParts, targetAlias, cte, source, onClause,
+                new MergeClauses(matchedClauses, notMatchedClauses, ImmutableList.of()));
+    }
+
+    ExternalRowLevelMergePlanBuilder(List<String> targetNameParts, Optional<String> targetAlias,
+            Optional<LogicalPlan> cte, LogicalPlan source, Expression onClause, MergeClauses clauses) {
         this.targetNameParts = Utils.copyRequiredList(targetNameParts);
         this.targetAlias = Objects.requireNonNull(targetAlias, "targetAlias should not be null");
         if (targetAlias.isPresent()) {
@@ -100,10 +109,9 @@ public class ExternalRowLevelMergePlanBuilder {
         this.cte = Objects.requireNonNull(cte, "cte should not be null");
         this.source = Objects.requireNonNull(source, "source should not be null");
         this.onClause = Objects.requireNonNull(onClause, "onClause should not be null");
-        this.matchedClauses = Utils.fastToImmutableList(
-                Objects.requireNonNull(matchedClauses, "matchedClauses should not be null"));
-        this.notMatchedClauses = Utils.fastToImmutableList(
-                Objects.requireNonNull(notMatchedClauses, "notMatchedClauses should not be null"));
+        this.matchedClauses = clauses.getMatched();
+        this.notMatchedClauses = clauses.getNotMatched();
+        this.notMatchedBySource = clauses.getNotMatchedBySource();
     }
 
     private TableIf getTargetTable(ConnectContext ctx) {
@@ -111,7 +119,8 @@ public class ExternalRowLevelMergePlanBuilder {
         return RelationUtil.getTable(qualifiedTableName, ctx.getEnv(), Optional.empty());
     }
 
-    private LogicalPlan generateBasePlan() {
+    private LogicalPlan generateBasePlan(MergeClauseScope targetScope, MergeClauseScope sourceScope,
+            List<NamedExpression> hidden) {
         LogicalPlan targetPlan = LogicalPlanBuilderAssistant.withCheckPolicy(
                 new UnboundRelation(
                         StatementScopeIdGenerator.newRelationId(),
@@ -121,46 +130,47 @@ public class ExternalRowLevelMergePlanBuilder {
         if (targetAlias.isPresent()) {
             targetPlan = new LogicalSubQueryAlias<>(targetAlias.get(), targetPlan);
         }
-        return MergeUtils.buildMergeJoin(targetPlan, source, onClause, !notMatchedClauses.isEmpty());
+        return MergeUtils.buildMergeJoin(targetScope.project(targetPlan, hidden),
+                sourceScope.project(source, ImmutableList.of()), onClause,
+                !notMatchedClauses.isEmpty(), !notMatchedBySource.isEmpty());
     }
 
-    private NamedExpression generateBranchLabel(Expression rowIdExpr, boolean retainUnselectedMatches) {
+    private NamedExpression generateBranchLabel(Expression rowIdExpr, boolean retainUnselectedMatches,
+            MergeClauseScope targetScope, MergeClauseScope sourceScope) {
+        int targetOffset = matchedClauses.size() + notMatchedClauses.size();
         // A non-null fallback survives the action filter, but only on the matched side.
         Expression matchedLabel = retainUnselectedMatches
-                ? new IntegerLiteral(matchedClauses.size() + notMatchedClauses.size())
+                ? new IntegerLiteral(targetOffset + notMatchedBySource.size())
                 : new NullLiteral(IntegerType.INSTANCE);
-        for (int i = matchedClauses.size() - 1; i >= 0; i--) {
-            MergeMatchedClause clause = matchedClauses.get(i);
-            if (i != matchedClauses.size() - 1 && !clause.getCasePredicate().isPresent()) {
-                throw new AnalysisException("Only the last matched clause could without case predicate.");
-            }
-            Expression currentResult = new IntegerLiteral(i);
-            if (clause.getCasePredicate().isPresent()) {
-                matchedLabel = MergeUtils.selectBranch(
-                        clause.getCasePredicate().get(), currentResult, matchedLabel);
-            } else {
-                matchedLabel = currentResult;
-            }
+        matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
+                "Only the last matched clause could without case predicate.", 0, matchedLabel);
+        Expression inserted = chooseAction(notMatchedClauses,
+                clause -> clause.getCasePredicate().map(sourceScope::bind),
+                "Only the last not matched clause could without case predicate.",
+                matchedClauses.size(), new NullLiteral(IntegerType.INSTANCE));
+        Expression label = MergeUtils.selectBranch(new Not(new IsNull(rowIdExpr)), matchedLabel, inserted);
+        if (!notMatchedBySource.isEmpty()) {
+            Expression targetOnly = chooseAction(notMatchedBySource,
+                    clause -> clause.getCasePredicate().map(targetScope::bind),
+                    "Only the last not matched by source clause can omit its predicate",
+                    targetOffset, new NullLiteral(IntegerType.INSTANCE));
+            label = MergeUtils.selectBranch(new IsNull(sourceScope.presence()), targetOnly, label);
         }
+        return new UnboundAlias(label, BRANCH_LABEL);
+    }
 
-        Expression notMatchedLabel = new NullLiteral(IntegerType.INSTANCE);
-        for (int i = notMatchedClauses.size() - 1; i >= 0; i--) {
-            MergeNotMatchedClause clause = notMatchedClauses.get(i);
-            if (i != notMatchedClauses.size() - 1 && !clause.getCasePredicate().isPresent()) {
-                throw new AnalysisException("Only the last not matched clause could without case predicate.");
+    private static <T> Expression chooseAction(List<T> clauses, Function<T, Optional<Expression>> predicate,
+            String missingPredicateError, int offset, Expression fallback) {
+        Expression label = fallback;
+        for (int i = clauses.size() - 1; i >= 0; i--) {
+            Optional<Expression> condition = predicate.apply(clauses.get(i));
+            if (i != clauses.size() - 1 && !condition.isPresent()) {
+                throw new AnalysisException(missingPredicateError);
             }
-            Expression currentResult = new IntegerLiteral(i + matchedClauses.size());
-            if (clause.getCasePredicate().isPresent()) {
-                notMatchedLabel = MergeUtils.selectBranch(
-                        clause.getCasePredicate().get(), currentResult, notMatchedLabel);
-            } else {
-                notMatchedLabel = currentResult;
-            }
+            Expression action = new IntegerLiteral(offset + i);
+            label = condition.isPresent() ? MergeUtils.selectBranch(condition.get(), action, label) : action;
         }
-
-        return new UnboundAlias(MergeUtils.selectBranch(
-                new Not(new IsNull(rowIdExpr)), matchedLabel, notMatchedLabel),
-                BRANCH_LABEL);
+        return label;
     }
 
     private List<Expression> buildPositionProjection(Expression rowIdExpr, List<Column> columns, byte operation) {
@@ -178,7 +188,8 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     private List<Expression> buildUpdateProjection(MergeMatchedClause clause, Expression rowIdExpr,
-            List<Column> columns, ConnectContext ctx, ExternalTable targetTable) {
+            List<Column> columns, ConnectContext ctx, ExternalTable targetTable,
+            Function<Expression, Expression> bind) {
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (EqualTo equalTo : clause.getAssignments()) {
             List<String> nameParts = ((UnboundSlot) equalTo.left()).getNameParts();
@@ -208,9 +219,9 @@ public class ExternalRowLevelMergePlanBuilder {
             if (colNameToExpression.containsKey(column.getName())) {
                 Expression value = ConnectorWriteSchemaUtils.resolveExplicitDefault(
                         colNameToExpression.remove(column.getName()), column);
-                projection.add(ConnectorWriteSchemaUtils.resolveDefaultReferences(
+                projection.add(bind.apply(ConnectorWriteSchemaUtils.resolveDefaultReferences(
                         value, columns, targetTable, ctx,
-                        targetNameParts, targetAlias.orElse(null)));
+                        targetNameParts, targetAlias.orElse(null))));
             } else {
                 List<String> nameParts = Lists.newArrayList(targetNameInPlan);
                 nameParts.add(column.getName());
@@ -226,7 +237,7 @@ public class ExternalRowLevelMergePlanBuilder {
 
     private List<Expression> buildInsertProjection(MergeNotMatchedClause clause,
             List<Column> columns, ConnectContext ctx, ExternalTable targetTable,
-            DataType rowIdType) {
+            DataType rowIdType, MergeClauseScope sourceScope) {
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         if (!clause.getColNames().isEmpty()) {
             if (clause.getColNames().size() != clause.getRow().size()) {
@@ -285,7 +296,7 @@ public class ExternalRowLevelMergePlanBuilder {
                         value, columns, targetTable, ctx,
                         targetNameParts, targetAlias.orElse(null));
             }
-            projection.add(value);
+            projection.add(sourceScope.bind(value));
         }
         if (!colNameToExpression.isEmpty()) {
             throw new AnalysisException("unknown column in target table: "
@@ -323,35 +334,32 @@ public class ExternalRowLevelMergePlanBuilder {
     private LogicalPlan buildMergeProjectPlan(ConnectContext ctx, ExternalTable icebergTable) {
         List<Column> columns = ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable);
 
-        LogicalPlan plan = generateBasePlan();
-        plan = injectRowIdColumn(plan, icebergTable);
-
         // A self-merge has two relations with the same table id. Only the target locator
         // distinguishes matched rows from right-outer inserts.
         NamedExpression rowIdExpr = targetSlot(Column.ICEBERG_ROWID_COL);
         boolean trackMatches = ((PluginDrivenExternalTable) icebergTable).requiresMergeMatchTracking();
-        boolean retainUnselectedMatches = trackMatches && !matchedClauses.isEmpty()
-                && matchedClauses.get(matchedClauses.size() - 1).getCasePredicate().isPresent();
+        // A pure INSERT skips duplicate matched rows. BY SOURCE still needs the cardinality
+        // check even if the statement has no WHEN MATCHED actions at all.
+        boolean retainUnselectedMatches = trackMatches && (matchedClauses.isEmpty()
+                ? !notMatchedBySource.isEmpty()
+                : matchedClauses.get(matchedClauses.size() - 1).getCasePredicate().isPresent());
         boolean deleteOnce = trackMatches && matchedClauses.size() == 1 && matchedClauses.get(0).isDelete()
                 && !matchedClauses.get(0).getCasePredicate().isPresent();
-        List<NamedExpression> outputProjections = new ArrayList<>();
-        outputProjections.add(new UnboundStar(ImmutableList.of()));
+        MergeClauseScope targetScope = new MergeClauseScope(ctx.getStatementContext(), true);
+        MergeClauseScope sourceScope = new MergeClauseScope(ctx.getStatementContext(),
+                ((PluginDrivenExternalTable) icebergTable).supportsMergeNotMatchedBySource());
+        List<NamedExpression> hidden = new ArrayList<>();
         if (!Util.showHiddenColumns()) {
-            outputProjections.add(rowIdExpr);
+            hidden.add(rowIdExpr);
             // Pass through the connector-reserved row-lineage columns in schema order (the connector appends
             // _row_id before _last_updated_sequence_number), read via the neutral reservedPassthrough marker
             // instead of matching iceberg column names.
             for (Column column : columns) {
                 if (column.isReservedPassthrough()) {
-                    outputProjections.add(targetSlot(column.getName()));
+                    hidden.add(targetSlot(column.getName()));
                 }
             }
         }
-        outputProjections.add(generateBranchLabel(rowIdExpr, retainUnselectedMatches));
-        plan = new LogicalProject<>(outputProjections, plan);
-
-        plan = new LogicalFilter<>(ImmutableSet.of(new Not(new IsNull(new UnboundSlot(BRANCH_LABEL)))), plan);
-
         List<List<Expression>> finalProjections = new ArrayList<>();
         for (MergeMatchedClause clause : matchedClauses) {
             if (clause.isDelete()) {
@@ -359,7 +367,7 @@ public class ExternalRowLevelMergePlanBuilder {
                         ? MergeOperation.DELETE_ONCE_OPERATION_NUMBER : MergeOperation.DELETE_OPERATION_NUMBER));
             } else {
                 finalProjections.add(buildUpdateProjection(
-                        clause, rowIdExpr, columns, ctx, icebergTable));
+                        clause, rowIdExpr, columns, ctx, icebergTable, Function.identity()));
             }
         }
 
@@ -367,12 +375,27 @@ public class ExternalRowLevelMergePlanBuilder {
                 RowLevelDmlRowIdUtils.getRowIdColumn(icebergTable).getType());
         for (MergeNotMatchedClause clause : notMatchedClauses) {
             finalProjections.add(buildInsertProjection(
-                    clause, columns, ctx, icebergTable, rowIdType));
+                    clause, columns, ctx, icebergTable, rowIdType, sourceScope));
+        }
+        for (MergeMatchedClause clause : notMatchedBySource) {
+            finalProjections.add(clause.isDelete()
+                    ? buildPositionProjection(rowIdExpr, columns, MergeOperation.DELETE_OPERATION_NUMBER)
+                    : buildUpdateProjection(clause, rowIdExpr, columns, ctx, icebergTable, targetScope::bind));
         }
         if (retainUnselectedMatches) {
             finalProjections.add(buildPositionProjection(rowIdExpr, columns,
                     MergeOperation.MATCH_ONLY_OPERATION_NUMBER));
         }
+
+        NamedExpression label = generateBranchLabel(rowIdExpr, retainUnselectedMatches, targetScope, sourceScope);
+        LogicalPlan plan = generateBasePlan(targetScope, sourceScope, hidden);
+        plan = injectRowIdColumn(plan, icebergTable);
+        List<NamedExpression> outputProjections = new ArrayList<>();
+        outputProjections.add(new UnboundStar(ImmutableList.of()));
+        outputProjections.addAll(hidden);
+        outputProjections.add(label);
+        plan = new LogicalProject<>(outputProjections, plan);
+        plan = new LogicalFilter<>(ImmutableSet.of(new Not(new IsNull(new UnboundSlot(BRANCH_LABEL)))), plan);
 
         List<String> colNames = new ArrayList<>();
         colNames.add(MergeOperation.OPERATION_COLUMN);
@@ -420,6 +443,7 @@ public class ExternalRowLevelMergePlanBuilder {
                 ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable),
                 outputExprs,
                 matchedClauses.stream().anyMatch(clause -> !clause.isDelete())
+                        || notMatchedBySource.stream().anyMatch(clause -> !clause.isDelete())
                         || !notMatchedClauses.isEmpty(),
                 true,
                 Optional.empty(),

@@ -1053,6 +1053,7 @@ import org.apache.doris.nereids.trees.plans.commands.load.PauseRoutineLoadComman
 import org.apache.doris.nereids.trees.plans.commands.load.ResumeRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.ShowCreateRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.StopRoutineLoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeClauses;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeNotMatchedClause;
@@ -1559,7 +1560,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ctx.identifier() != null ? ctx.identifier().getText() : null);
             LogicalPlan source = plan(ctx.relationPrimary());
             Expression onClause = typedVisit(ctx.expression());
-            List<MergeMatchedClause> matchedClauses = visit(ctx.mergeMatchedClause(), MergeMatchedClause.class);
+            List<MergeMatchedClause> matchedClauses = new ArrayList<>();
+            List<MergeMatchedClause> bySource = new ArrayList<>();
+            for (MergeMatchedClauseContext clause : ctx.mergeMatchedClause()) {
+                List<MergeMatchedClause> actions = clause.SOURCE() == null ? matchedClauses : bySource;
+                actions.add(visitMergeMatchedClause(clause));
+            }
             List<MergeNotMatchedClause> notMatchedClauses = visit(ctx.mergeNotMatchedClause(),
                     MergeNotMatchedClause.class);
             Optional<LogicalPlan> cte = Optional.empty();
@@ -1567,7 +1573,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 cte = Optional.ofNullable(withCte(source, ctx.cteContext));
             }
             return withExplain(new MergeIntoCommand(targetNameParts, targetAlias, cte,
-                    source, onClause, matchedClauses, notMatchedClauses), ctx.explainContext);
+                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource)),
+                    ctx.explainContext);
         });
     }
 

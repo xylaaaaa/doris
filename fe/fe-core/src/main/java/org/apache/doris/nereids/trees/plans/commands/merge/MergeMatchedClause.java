@@ -26,7 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * matched clause for merge into.
+ * An UPDATE or DELETE action on an existing target row, with or without a matching source.
  */
 public class MergeMatchedClause {
 

@@ -160,7 +160,7 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
             default:
                 return new ExternalRowLevelMergePlanBuilder(
                         args.getTargetNameParts(), args.getTargetAlias(), args.getCte(),
-                        args.getSource(), args.getOnClause(), args.getMatchedClauses(), args.getNotMatchedClauses())
+                        args.getSource(), args.getOnClause(), args.getMergeClauses())
                         .buildMergePlan(ctx, externalTable);
         }
     }

@@ -1874,6 +1874,22 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testMergeBySourceGrammar() {
+        NereidsParser parser = new NereidsParser();
+        String prefix = "MERGE INTO target t USING source s ON t.id = s.id ";
+        Assertions.assertInstanceOf(MergeIntoCommand.class, parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY SOURCE AND t.source IS NULL THEN UPDATE SET source = 1 "
+                + "WHEN NOT MATCHED BY SOURCE THEN DELETE "
+                + "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.source)"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY SOURCE THEN INSERT VALUES(1)"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN MATCHED BY SOURCE THEN DELETE"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY THEN DELETE"));
+    }
+
+    @Test
     public void testMergeInto() throws Exception {
         NereidsParser parser = new NereidsParser();
         String sql;

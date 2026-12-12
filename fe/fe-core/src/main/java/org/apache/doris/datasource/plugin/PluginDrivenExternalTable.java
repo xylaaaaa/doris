@@ -439,6 +439,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return withRowLevelWriteProvider(ConnectorWritePlanProvider::requiresMergeMatchTracking);
     }
 
+    public boolean supportsMergeNotMatchedBySource() {
+        return withRowLevelWriteProvider(ConnectorWritePlanProvider::supportsMergeNotMatchedBySource);
+    }
+
     private <T> T withRowLevelWriteProvider(Function<ConnectorWritePlanProvider, T> action) {
         if (!(catalog instanceof PluginDrivenExternalCatalog)) {
             throw new DorisConnectorException("Row-level DML requires a plugin-driven catalog");

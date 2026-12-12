@@ -426,7 +426,7 @@ nonExplainableDmlStatement
     ;
 
 mergeMatchedClause
-    : WHEN MATCHED (AND casePredicate=expression)? THEN
+    : WHEN (MATCHED | NOT MATCHED BY SOURCE) (AND casePredicate=expression)? THEN
         (UPDATE SET updateAssignmentSeq | DELETE)
     ;
 
@@ -2653,6 +2653,7 @@ nonReserved
     | SNAPSHOT
     | SNAPSHOTS
     | SONAME
+    | SOURCE
     | SPLIT
     | SQL
     | STAGE
