@@ -170,7 +170,8 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
         log(2, Map.of("metaData", metadata));
         Snapshot suspended = latest();
         var failure = Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaKernelCompat.validateDelete(suspended, DeltaLakeCatalogType.FILESYSTEM));
+                () -> DeltaKernelCompat.validateRowChange(suspended, DeltaLakeCatalogType.FILESYSTEM,
+                        WriteOperation.DELETE));
         Assertions.assertTrue(failure.getMessage().contains("suspended"));
         Assertions.assertFalse(Files.exists(version(3)));
     }

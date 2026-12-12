@@ -34,9 +34,8 @@ import java.util.Optional;
  * <p>The dispatching command ({@code UpdateCommand}/{@code DeleteFromCommand}/{@code MergeIntoCommand})
  * resolves the table (preserving its own swallow/throw discipline) and builds the matching variant via the
  * {@code forDelete}/{@code forUpdate}/{@code forMerge} factories. Fields are a union across the three
- * operations; only the relevant ones are populated per factory. {@code cte} is forwarded for MERGE only —
- * UPDATE/DELETE drop it, faithful to {@code ExternalRowLevelUpdatePlanBuilder}/
- * {@code ExternalRowLevelDeletePlanBuilder}, which carry no CTE.</p>
+ * operations; only the relevant ones are populated per factory. UPDATE and MERGE forward their
+ * optional CTE. DELETE supplies the complete logical query.</p>
  */
 public final class RowLevelDmlArgs {
 

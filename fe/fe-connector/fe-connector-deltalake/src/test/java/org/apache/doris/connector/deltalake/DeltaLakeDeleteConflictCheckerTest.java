@@ -388,7 +388,8 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         ((ObjectNode) metadata.get("configuration")).put("delta.isolationLevel", "WriteSerializable");
         log(3, Map.of("metaData", metadata));
         var failure = Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaKernelCompat.validateDelete(latest(), DeltaLakeCatalogType.FILESYSTEM));
+                () -> DeltaKernelCompat.validateRowChange(latest(), DeltaLakeCatalogType.FILESYSTEM,
+                        WriteOperation.DELETE));
         Assertions.assertTrue(failure.getMessage().contains("isolation level"));
         Assertions.assertFalse(Files.exists(version(4)));
     }

@@ -27,11 +27,13 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
+import org.apache.doris.thrift.TDeltaLakeWriteMode;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -153,6 +155,35 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
+    void updateRequiresTheRightTargetScanAndAWorkerThatUnderstandsBothImages() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        Request bound = bind(Map.of());
+        var table = bound.table();
+        var writes = connector.getWritePlanProvider(table);
+        Assertions.assertTrue(writes.requiresRowLevelWriteDistribution());
+        var update = new Request(table, bound.columns(), bound.identity(), Map.of(),
+                WriteOperation.UPDATE, false, Optional.empty());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, update));
+        metadata.validateRowLevelDmlMode(session, table, WriteOperation.UPDATE);
+        connector.getScanPlanProvider(table).planScan(session, ConnectorScanRequest.builder(table,
+                List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build());
+        var delete = new Request(table, bound.columns(), bound.identity(), Map.of(),
+                WriteOperation.DELETE, false, Optional.empty());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
+        var plan = writes.planWrite(session, update).getDataSink();
+        Assertions.assertEquals("deltalake-merge", plan.getRequiredWorkerCapability());
+        var sink = plan.getDeltalakeTableSink();
+        Assertions.assertEquals(TDeltaLakeWriteMode.MERGE_COW, sink.getWriteMode());
+        Assertions.assertTrue(sink.isSetCowScanParams() && sink.isSetCowWriteSchema());
+        Assertions.assertFalse(sink.isSetWriteSchema());
+        Assertions.assertEquals(Map.of(), sink.getDeleteTargetFiles());
+        var explain = new StringBuilder();
+        writes.appendExplainInfo(explain, "", session, update);
+        Assertions.assertTrue(explain.toString().contains("DELTA LAKE UPDATE"));
+        Assertions.assertTrue(explain.toString().contains("rowMode=MERGE_COW"));
+    }
+
+    @Test
     void creationIdentityNormalizesLocationsAndIncludesEveryTargetCoordinate() {
         var writes = connector.getWritePlanProvider();
         var reference = new DeltaLakeTableReference("s3a://bucket/a//b/../table/", "registration", false);
@@ -190,7 +221,8 @@ class DeltaLakeWritePlanProviderTest {
         version(0, SCHEMA, LEGACY, Map.of("delta.parquet.compression.codec", codec, "delta.targetFileSize", "4096"));
         Request request = bind(Map.of("p", ""));
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
-        Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
+        Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                WriteOperation.DELETE, WriteOperation.UPDATE),
                 writes.supportedOperations());
         Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, writes.getRowChangeStyle());
         Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
@@ -596,7 +628,8 @@ class DeltaLakeWritePlanProviderTest {
         try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
                 ConnectorMetadata md = remote.getMetadata(session);
                 ConnectorTransaction tx = md.beginTransaction(session)) {
-            Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
+            Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                    WriteOperation.DELETE, WriteOperation.UPDATE),
                     remote.getWritePlanProvider().supportedOperations());
             Assertions.assertNotNull(tx);
         }

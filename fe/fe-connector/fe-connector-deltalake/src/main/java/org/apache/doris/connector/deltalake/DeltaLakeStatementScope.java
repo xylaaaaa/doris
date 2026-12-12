@@ -115,15 +115,10 @@ final class DeltaLakeStatementScope {
     private record DeleteTarget(ReadTable table, DeltaLakeDeleteScan scan) {
     }
 
-    static DeltaLakeDeleteScan beginDelete(ConnectorSession session, DeltaLakeTableHandle handle,
-            DeltaLakeRuntime runtime, Snapshot base) {
-        return beginRowChange(session, handle, runtime, base, WriteOperation.DELETE);
-    }
-
     static DeltaLakeDeleteScan beginRowChange(ConnectorSession session, DeltaLakeTableHandle handle,
             DeltaLakeRuntime runtime, Snapshot base, WriteOperation operation) {
         if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
-            throw new DorisConnectorException("Delta DELETE requires a statement scope");
+            throw new DorisConnectorException("Delta " + operation + " requires a statement scope");
         }
         // Unlike the split-planning memo, this survives endPlanning until planWrite binds the transaction.
         ReadTable table = new ReadTable(memo(session).location(session, handle, runtime), handle.getTableId());

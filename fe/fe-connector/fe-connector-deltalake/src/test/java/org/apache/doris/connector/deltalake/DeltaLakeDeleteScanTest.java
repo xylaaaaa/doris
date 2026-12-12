@@ -257,7 +257,8 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
         var schema = new StructType().add(DeltaLakeDeleteScan.ROW_ID, IntegerType.INTEGER);
         DeltaKernelCompat.createTable(runtime.engine, location, schema, DataLayoutSpec.noDataLayout(), Map.of(), null);
         var error = Assertions.assertThrows(DorisConnectorException.class, () ->
-                DeltaKernelCompat.validateDelete(latest(), DeltaLakeCatalogType.FILESYSTEM));
+                DeltaKernelCompat.validateRowChange(latest(), DeltaLakeCatalogType.FILESYSTEM,
+                        WriteOperation.DELETE));
         Assertions.assertTrue(error.getMessage().contains("row locator"));
     }
 }

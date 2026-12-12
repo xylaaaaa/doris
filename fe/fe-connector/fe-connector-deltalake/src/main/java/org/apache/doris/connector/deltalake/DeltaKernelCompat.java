@@ -553,17 +553,17 @@ final class DeltaKernelCompat {
         validateDdl(snapshot.getPath(), snapshot.getProtocol(), snapshot.getMetadata(), type);
     }
 
-    static void validateDelete(Snapshot snapshot, DeltaLakeCatalogType type) {
+    static void validateRowChange(Snapshot snapshot, DeltaLakeCatalogType type, WriteOperation operation) {
         checkAppendOnly(snapshot.getMetadata(), true);
         validateAppend(snapshot, type);
         String isolation = snapshot.getTableProperties().getOrDefault("delta.isolationLevel", "Serializable");
         if (!"Serializable".equalsIgnoreCase(isolation)) {
-            throw new DorisConnectorException("Unsupported Delta DELETE isolation level: " + isolation);
+            throw new DorisConnectorException("Unsupported Delta " + operation + " isolation level: " + isolation);
         }
         // Kernel 4.4.1 always assigns ranges when the protocol supports row tracking.
         // Spark can suspend range assignment while removing the feature.
         if (Boolean.parseBoolean(snapshot.getTableProperties().get("delta.rowTrackingSuspended"))) {
-            throw new DorisConnectorException("Cannot DELETE while Delta row tracking is suspended");
+            throw new DorisConnectorException("Cannot " + operation + " while Delta row tracking is suspended");
         }
         if (rowTrackingEnabled(snapshot)) {
             if (!supportsRowTracking(snapshot)) {
@@ -574,7 +574,7 @@ final class DeltaKernelCompat {
             MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(snapshot.getMetadata());
         }
         if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
-            throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
+            throw new DorisConnectorException("Delta " + operation + " row locator conflicts with an existing column: "
                     + DeltaLakeDeleteScan.ROW_ID);
         }
     }
