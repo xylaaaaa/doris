@@ -138,6 +138,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1498,6 +1499,28 @@ final class DeltaKernelCompat {
                     version, snapshot.getPath(), e.getClass().getSimpleName());
         }
         return false;
+    }
+
+    static CloseableIterator<Row> jsonWriteRows(String path, CloseableIterator<Row> rows) {
+        return FileNames.isChecksumFile(path) ? rows.map(DeltaKernelCompat::checksumForJson) : rows;
+    }
+
+    private static Row checksumForJson(Row checksum) {
+        int files = CRCInfo.CRC_FILE_SCHEMA.indexOf("allFiles");
+        if (checksum.isNullAt(files)) {
+            return checksum;
+        }
+        // Kernel 4.4.1 expands a nested struct across the entire array in GenericColumnVector.getChild.
+        // A null DV on any sibling then breaks JSON serialization of a non-null DV. Omit the optional
+        // allFiles cache only for mixed arrays, retaining the full checksum including both DV metrics.
+        ColumnVector vectors = checksum.getArray(files).getElements()
+                .getChild(AddFile.FULL_SCHEMA.indexOf("deletionVector"));
+        for (int i = 1; i < vectors.getSize(); i++) {
+            if (vectors.isNullAt(i) != vectors.isNullAt(0)) {
+                return new DelegateRow(checksum, Collections.singletonMap(files, null));
+            }
+        }
+        return checksum;
     }
 
     static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {

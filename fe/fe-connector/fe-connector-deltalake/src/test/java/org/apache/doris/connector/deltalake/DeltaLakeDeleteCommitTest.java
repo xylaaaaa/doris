@@ -34,6 +34,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
+import io.delta.kernel.internal.checksum.CRCInfo;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.internal.deletionvectors.DeletionVectorStoredBitmap;
 import io.delta.kernel.transaction.DataLayoutSpec;
@@ -207,6 +208,45 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(2, crc.get("numFiles").asLong());
         Assertions.assertEquals(84, crc.get("tableSizeBytes").asLong());
         Assertions.assertTrue(crc.path("domainMetadata").toString().contains("99"));
+        Assertions.assertEquals(2, crc.path("allFiles").size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 20, 21})
+    void preserveKernelFileListPolicyForOrdinaryFiles(int count) throws Exception {
+        create();
+        Object[] adds = new Object[count];
+        for (int i = 0; i < count; i++) {
+            adds[i] = Map.of("add", Map.of("path", name(QUERY, i), "size", 42, "partitionValues", Map.of(),
+                    "dataChange", true, "modificationTime", 7, "stats", STATS));
+        }
+        log(1, adds);
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, latest(), 1);
+        var crc = JSON.readTree(Files.readString(version(1).resolveSibling("00000000000000000001.crc")));
+        Assertions.assertEquals(count, crc.get("numFiles").asLong());
+        Assertions.assertEquals(42L * count, crc.get("tableSizeBytes").asLong());
+        if (count <= CRCInfo.DEFAULT_ALL_FILES_IN_CRC_THRESHOLD) {
+            Assertions.assertEquals(count, crc.path("allFiles").size());
+        } else {
+            Assertions.assertFalse(crc.hasNonNull("allFiles"));
+        }
+    }
+
+    @Test
+    void recoverChecksumForFilesWithAndWithoutVectors() throws Exception {
+        fixture();
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, base, 1);
+        Path path = version(1).resolveSibling("00000000000000000001.crc");
+        String original = Files.readString(path);
+        var crc = JSON.readTree(original);
+        Assertions.assertEquals(2, crc.get("numFiles").asLong());
+        Assertions.assertEquals(84, crc.get("tableSizeBytes").asLong());
+        Assertions.assertEquals(1, crc.get("numDeletionVectorsOpt").asLong());
+        Assertions.assertEquals(1, crc.get("numDeletedRecordsOpt").asLong());
+        Assertions.assertTrue(crc.path("domainMetadata").toString().contains("99"));
+        Assertions.assertFalse(crc.hasNonNull("allFiles"));
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, base, 1);
+        Assertions.assertEquals(original, Files.readString(path));
     }
 
     @Test
@@ -248,6 +288,14 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals("3", metrics.get("numTargetRowsDeleted").asText());
         Assertions.assertEquals("1", metrics.get("numTargetRowsInserted").asText());
         Assertions.assertTrue(actions(2, "domainMetadata").get(0).get("configuration").asText().contains("101"));
+        var crc = JSON.readTree(Files.readString(version(2).resolveSibling("00000000000000000002.crc")));
+        Assertions.assertEquals(4, crc.get("numFiles").asLong());
+        Assertions.assertEquals(2, crc.get("numDeletionVectorsOpt").asLong());
+        Assertions.assertEquals(5, crc.get("numDeletedRecordsOpt").asLong());
+        Assertions.assertEquals(actions(2, "add").stream().mapToLong(a -> a.get("size").asLong()).sum(),
+                crc.get("tableSizeBytes").asLong());
+        Assertions.assertTrue(crc.path("domainMetadata").toString().contains("101"));
+        Assertions.assertFalse(crc.hasNonNull("allFiles"));
     }
 
     @Test
