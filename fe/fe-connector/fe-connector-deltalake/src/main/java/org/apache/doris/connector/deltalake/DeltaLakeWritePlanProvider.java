@@ -93,6 +93,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     @Override
+    public boolean requiresStrictRowLevelAssignments() {
+        return true;
+    }
+
+    @Override
     public boolean requiresRowLevelWriteDistribution() {
         // Every original file must have exactly one writer assembling its vector or replacement.
         return true;

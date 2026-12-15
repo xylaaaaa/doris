@@ -85,7 +85,11 @@ doris::Status VCastExpr::open(doris::RuntimeState* state, VExprContext* context,
     for (auto& i : _children) {
         RETURN_IF_ERROR(i->open(state, context, scope));
     }
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+    // A checked cast below a conditional can fail on a branch that never runs. Let the
+    // parent select rows first. Functions requiring a constant argument request it via
+    // get_const_col during their own initialization. Keep eager caching for root casts.
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL &&
+        (!_is_strict_cast || context->root().get() == this)) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
     _open_finished = true;

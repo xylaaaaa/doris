@@ -25,6 +25,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -33,6 +34,7 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
@@ -80,7 +82,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     LogicalPlan buildMergeProjectPlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                      List<EqualTo> assignments, List<Column> columns, String tableName) {
+            List<EqualTo> assignments, List<Column> columns, String tableName, boolean checkedAssignments) {
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (EqualTo equalTo : assignments) {
             List<String> colNameParts = ((UnboundSlot) equalTo.left()).getNameParts();
@@ -90,7 +92,8 @@ public class ExternalRowLevelUpdatePlanBuilder {
                 throw new AnalysisException("Duplicate UPDATE assignment for column: " + name);
             }
         }
-        List<NamedExpression> updateColumns = buildUpdateSelectItems(colNameToExpression, columns, tableName);
+        List<NamedExpression> updateColumns = buildUpdateSelectItems(
+                colNameToExpression, columns, tableName, checkedAssignments);
         LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
         // A self-join in UPDATE ... FROM exposes a locator on both relations.
         List<String> qualifier = tableAlias == null ? nameParts : ImmutableList.of(tableAlias);
@@ -120,8 +123,8 @@ public class ExternalRowLevelUpdatePlanBuilder {
         List<Column> writeColumns = ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable);
         // pinAndGet records the identity paired with these request-scoped columns. Capture the sink snapshot
         // afterwards so a cached identity can never fence output bound from a newer connector generation.
-        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
-                ((PluginDrivenExternalTable) icebergTable).getWriteSchemaSnapshot();
+        PluginDrivenExternalTable table = (PluginDrivenExternalTable) icebergTable;
+        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
         List<EqualTo> resolvedAssignments = assignments.stream()
                 .map(assignment -> (EqualTo) assignment.withChildren(ImmutableList.of(
                         assignment.left(),
@@ -130,7 +133,8 @@ public class ExternalRowLevelUpdatePlanBuilder {
                                 ctx, nameParts, tableAlias))))
                 .collect(Collectors.toList());
         LogicalPlan queryPlan = buildMergeProjectPlan(
-                ctx, logicalQuery, resolvedAssignments, writeColumns, tableName);
+                ctx, logicalQuery, resolvedAssignments, writeColumns, tableName,
+                table.requiresStrictRowLevelAssignments());
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(queryPlan)) {
@@ -158,7 +162,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     List<NamedExpression> buildUpdateSelectItems(Map<String, Expression> colNameToExpression,
-                                                 List<Column> columns, String tableName) {
+            List<Column> columns, String tableName, boolean checkedAssignments) {
         List<NamedExpression> selectItems = new ArrayList<>();
         for (Column column : columns) {
             if (!column.isVisible()) {
@@ -166,6 +170,9 @@ public class ExternalRowLevelUpdatePlanBuilder {
             }
             if (colNameToExpression.containsKey(column.getName())) {
                 Expression expr = colNameToExpression.get(column.getName());
+                if (checkedAssignments && !expr.isNullLiteral()) {
+                    expr = new Cast(expr, DataType.fromCatalogType(column.getType()), false, true);
+                }
                 selectItems.add(expr instanceof UnboundSlot
                         ? ((NamedExpression) expr)
                         : new UnboundAlias(expr));

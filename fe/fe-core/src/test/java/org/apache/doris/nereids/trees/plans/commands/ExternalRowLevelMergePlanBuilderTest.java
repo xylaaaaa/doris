@@ -152,6 +152,7 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Mockito.doReturn(ImmutableList.of(data, rowId)).when(table).getFullSchema();
         Mockito.when(table.requiresMergeMatchTracking()).thenReturn(true);
         Mockito.when(table.supportsMergeNotMatchedBySource()).thenReturn(true);
+        Mockito.when(table.requiresStrictRowLevelAssignments()).thenReturn(true);
         LogicalPlan source = new LogicalOneRowRelation(new RelationId(0),
                 ImmutableList.of(new UnboundAlias(new IntegerLiteral(1), "id")));
         MergeMatchedClause targetOnly = new MergeMatchedClause(Optional.empty(),
@@ -168,6 +169,8 @@ public class ExternalRowLevelMergePlanBuilderTest {
                     builder.buildMergePlan(ctx, table);
             Assertions.assertTrue(sink.isWritesDataFiles());
             LogicalProject<?> top = (LogicalProject<?>) sink.child(0);
+            Assertions.assertTrue(top.getProjects().get(2).anyMatch(
+                    expr -> expr instanceof Cast && ((Cast) expr).isStrict()));
             Assertions.assertTrue(top.getProjects().get(0).anyMatch(expr ->
                     isLiteral(expr, Byte.toString(MergeOperation.MATCH_ONLY_OPERATION_NUMBER))));
             LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) top.child(0).child(0).child(0);

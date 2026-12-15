@@ -429,7 +429,7 @@ public class ExternalRowLevelMergePlanBuilder {
             }
         }
         plan = new LogicalProject<>(generateFinalProjections(colNames, outputTypes, finalProjections,
-                clauses.requiresSourceSchema()), plan);
+                table.requiresStrictRowLevelAssignments()), plan);
 
         if (cte.isPresent()) {
             plan = (LogicalPlan) cte.get().withChildren(plan);
