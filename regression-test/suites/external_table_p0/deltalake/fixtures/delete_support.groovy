@@ -128,6 +128,13 @@ class DeltaDeleteSupport {
     // Register existing Delta roots through a read-only, signed Glue endpoint. The callback can
     // pause GetTable at a physical write boundary without introducing a production test hook.
     void withGlue(String catalog, String db, String root, List<String> names, Closure verify) {
+        withGlueUpdates(catalog, db, root, names, null, verify)
+    }
+
+    // Only the schema-evolution test accepts a conditional UpdateTable. The other fixtures
+    // keep rejecting and counting unexpected changes to the Glue registration.
+    void withGlueUpdates(String catalog, String db, String root, List<String> names,
+                         Closure onUpdate, Closure verify) {
         String account = "123456789012"
         String access = "DELTA_DELETE_TEST"
         String token = UUID.randomUUID().toString()
@@ -168,6 +175,20 @@ class DeltaDeleteSupport {
                             response.Table = new LinkedHashMap(tables[request.Name])
                             callback.get()?.call(response.Table)
                             break
+                        case "AWSGlue.UpdateTable":
+                            String table = request.TableInput.Name
+                            if (onUpdate == null) {
+                                mutations.incrementAndGet()
+                                error = "AccessDeniedException"
+                            } else if (request.DatabaseName != db || tables[table]?.VersionId != request.VersionId) {
+                                error = "ConcurrentModificationException"
+                            } else if (!onUpdate.call(request)) {
+                                error = "AccessDeniedException"
+                            } else {
+                                tables[table] = request.TableInput + [DatabaseName: db,
+                                        VersionId: (request.VersionId.toInteger() + 1).toString()]
+                            }
+                            break
                         default:
                             mutations.incrementAndGet()
                             error = "AccessDeniedException"
@@ -195,7 +216,7 @@ class DeltaDeleteSupport {
                         'glue.secret_key'='${UUID.randomUUID()}', 'glue.session_token'='${token}'${storage(root)})""")
             }
             verify(callback)
-            suite.assertEquals(0, mutations.get(), "DELETE must not change the Glue registration")
+            suite.assertEquals(0, mutations.get(), "Unexpected Glue registration mutation")
         } finally {
             server.stop(0)
         }
