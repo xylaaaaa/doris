@@ -30,7 +30,6 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilderAssistant;
 import org.apache.doris.nereids.trees.expressions.Alias;
-import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -316,11 +315,11 @@ public class ExternalRowLevelMergePlanBuilder {
 
     static List<NamedExpression> generateFinalProjections(List<String> colNames,
             List<DataType> outputTypes, List<List<Expression>> finalProjections) {
-        return generateFinalProjections(colNames, outputTypes, finalProjections, false);
+        return generateFinalProjections(colNames, outputTypes, finalProjections, RowLevelAssignments.DEFAULT);
     }
 
     static List<NamedExpression> generateFinalProjections(List<String> colNames,
-            List<DataType> outputTypes, List<List<Expression>> finalProjections, boolean checkedAssignments) {
+            List<DataType> outputTypes, List<List<Expression>> finalProjections, RowLevelAssignments assignments) {
         for (List<Expression> projection : finalProjections) {
             if (projection.size() != finalProjections.get(0).size()) {
                 throw new AnalysisException("Column count doesn't match each other");
@@ -337,9 +336,8 @@ public class ExternalRowLevelMergePlanBuilder {
                 Expression value = finalProjections.get(j).get(i);
                 // When widening is disabled an incoming BIGINT can still fit an INT target. A
                 // value that does not fit must fail the selected action, never become a silent NULL.
-                Expression branch = checkedAssignments && i >= 2 && !value.isNullLiteral()
-                        ? new Cast(value, outputType, false, true)
-                        : TypeCoercionUtils.castUnbound(value, outputType);
+                Expression branch = i < 2 ? TypeCoercionUtils.castUnbound(value, outputType)
+                        : assignments.cast(value, outputType);
                 project = MergeUtils.selectBranch(
                         new EqualTo(new UnboundSlot(BRANCH_LABEL), new IntegerLiteral(j)),
                         branch, project);
@@ -429,7 +427,7 @@ public class ExternalRowLevelMergePlanBuilder {
             }
         }
         plan = new LogicalProject<>(generateFinalProjections(colNames, outputTypes, finalProjections,
-                table.requiresStrictRowLevelAssignments()), plan);
+                RowLevelAssignments.forTable(table)), plan);
 
         if (cte.isPresent()) {
             plan = (LogicalPlan) cte.get().withChildren(plan);

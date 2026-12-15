@@ -25,7 +25,6 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -34,7 +33,6 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
@@ -82,7 +80,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     LogicalPlan buildMergeProjectPlan(ConnectContext ctx, LogicalPlan logicalQuery,
-            List<EqualTo> assignments, List<Column> columns, String tableName, boolean checkedAssignments) {
+            List<EqualTo> assignments, List<Column> columns, String tableName, RowLevelAssignments policy) {
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (EqualTo equalTo : assignments) {
             List<String> colNameParts = ((UnboundSlot) equalTo.left()).getNameParts();
@@ -93,7 +91,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
             }
         }
         List<NamedExpression> updateColumns = buildUpdateSelectItems(
-                colNameToExpression, columns, tableName, checkedAssignments);
+                colNameToExpression, columns, tableName, policy);
         LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
         // A self-join in UPDATE ... FROM exposes a locator on both relations.
         List<String> qualifier = tableAlias == null ? nameParts : ImmutableList.of(tableAlias);
@@ -134,7 +132,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
                 .collect(Collectors.toList());
         LogicalPlan queryPlan = buildMergeProjectPlan(
                 ctx, logicalQuery, resolvedAssignments, writeColumns, tableName,
-                table.requiresStrictRowLevelAssignments());
+                RowLevelAssignments.forTable(table));
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(queryPlan)) {
@@ -162,17 +160,14 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     List<NamedExpression> buildUpdateSelectItems(Map<String, Expression> colNameToExpression,
-            List<Column> columns, String tableName, boolean checkedAssignments) {
+            List<Column> columns, String tableName, RowLevelAssignments policy) {
         List<NamedExpression> selectItems = new ArrayList<>();
         for (Column column : columns) {
             if (!column.isVisible()) {
                 continue;
             }
             if (colNameToExpression.containsKey(column.getName())) {
-                Expression expr = colNameToExpression.get(column.getName());
-                if (checkedAssignments && !expr.isNullLiteral()) {
-                    expr = new Cast(expr, DataType.fromCatalogType(column.getType()), false, true);
-                }
+                Expression expr = policy.update(colNameToExpression.get(column.getName()), column);
                 selectItems.add(expr instanceof UnboundSlot
                         ? ((NamedExpression) expr)
                         : new UnboundAlias(expr));

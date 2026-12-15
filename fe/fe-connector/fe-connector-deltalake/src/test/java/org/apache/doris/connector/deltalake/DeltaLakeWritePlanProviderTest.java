@@ -167,6 +167,7 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertTrue(writes.requiresMergeMatchTracking());
         Assertions.assertTrue(writes.supportsMergeNotMatchedBySource());
         Assertions.assertTrue(writes.requiresStrictRowLevelAssignments());
+        Assertions.assertTrue(writes.matchesRowLevelStructFieldsByName());
         var update = new Request(table, bound.columns(), bound.identity(), Map.of(),
                 operation, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, update));

@@ -77,7 +77,7 @@ final class DeltaLakeMergeSchema {
 
             StructField target = current.at(index);
             DataType previous = target.getDataType();
-            if (sameShape(previous, incoming) || DeltaLakeFeatureCheck.supportedWidening(incoming, previous)) {
+            if (fitsExistingType(previous, incoming)) {
                 continue;
             }
             if (!DeltaLakeFeatureCheck.supportedWidening(previous, incoming)) {
@@ -98,6 +98,37 @@ final class DeltaLakeMergeSchema {
             }
         }
         return new StructType(fields);
+    }
+
+    // Input fields are resolved by name. Changing their order does not alter the table's
+    // schema, IDs or physical order. Only the top-level caller may actually widen a field.
+    private static boolean fitsExistingType(DataType target, DataType source) {
+        if (target instanceof StructType current && source instanceof StructType incoming) {
+            if (current.length() != incoming.length()) {
+                return false;
+            }
+            Map<String, DataType> types = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (StructField field : incoming.fields()) {
+                if (types.put(field.getName(), field.getDataType()) != null) {
+                    return false;
+                }
+            }
+            for (StructField field : current.fields()) {
+                DataType input = types.remove(field.getName());
+                if (input == null || !fitsExistingType(field.getDataType(), input)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (target instanceof ArrayType current && source instanceof ArrayType incoming) {
+            return fitsExistingType(current.getElementType(), incoming.getElementType());
+        }
+        if (target instanceof MapType current && source instanceof MapType incoming) {
+            return fitsExistingType(current.getKeyType(), incoming.getKeyType())
+                    && fitsExistingType(current.getValueType(), incoming.getValueType());
+        }
+        return target.equals(source) || DeltaLakeFeatureCheck.supportedWidening(source, target);
     }
 
     static void verifyOutput(StructType schema, List<ConnectorColumn> bound) {

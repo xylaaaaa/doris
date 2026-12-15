@@ -222,7 +222,7 @@ class DeltaLakeMergeSchemaTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void nestedChildrenAreNullableOnAddAndMayNotBeReordered() throws Exception {
+    void sourceFieldOrderDoesNotChangeNestedSchemaOrOutputOrder() throws Exception {
         Snapshot base = create();
         var pair = ConnectorType.structOf(Arrays.asList("a", "b"),
                 List.of(ConnectorType.of("INT"), ConnectorType.of("INT")), List.of(false, false), List.of());
@@ -236,7 +236,19 @@ class DeltaLakeMergeSchemaTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(plan(latest(), input).isEmpty());
         var swapped = ConnectorType.structOf(Arrays.asList("b", "a"),
                 List.of(ConnectorType.of("INT"), ConnectorType.of("INT")));
+        var reordered = new ConnectorColumn("items", ConnectorType.arrayOf(swapped), "", true, null);
+        Assertions.assertTrue(plan(latest(), reordered).isEmpty());
+        // Reordered inputs are projected in table order. An already bound output must be exact.
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeMergeSchema.verifyOutput(
+                evolution.schema(), List.of(source("id", "INT"), reordered)));
+        var renamed = ConnectorType.structOf(Arrays.asList("c", "a"),
+                List.of(ConnectorType.of("INT"), ConnectorType.of("INT")));
         Assertions.assertThrows(DorisConnectorException.class, () -> plan(latest(),
-                new ConnectorColumn("items", ConnectorType.arrayOf(swapped), "", true, null)));
+                new ConnectorColumn("items", ConnectorType.arrayOf(renamed), "", true, null)));
+        var wider = ConnectorType.structOf(Arrays.asList("b", "a"),
+                List.of(ConnectorType.of("BIGINT"), ConnectorType.of("INT")));
+        Assertions.assertThrows(DorisConnectorException.class, () -> plan(latest(),
+                new ConnectorColumn("items", ConnectorType.arrayOf(wider), "", true, null)));
+        Assertions.assertEquals(evolution.schema(), latest().getSchema());
     }
 }

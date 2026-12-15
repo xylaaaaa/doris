@@ -81,7 +81,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
                 basePlan);
 
         List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
-        LogicalPlan plan = command.buildMergeProjectPlan(ctx, basePlan, ImmutableList.of(), columns, "t", false);
+        LogicalPlan plan = command.buildMergeProjectPlan(
+                ctx, basePlan, ImmutableList.of(), columns, "t", RowLevelAssignments.DEFAULT);
         Assertions.assertTrue(plan instanceof LogicalProject);
         List<NamedExpression> projects = ((LogicalProject<?>) plan).getProjects();
         Assertions.assertEquals(3, projects.size());
@@ -119,14 +120,14 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
         EqualTo assignment = new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1));
         LogicalProject<?> project = (LogicalProject<?>) builder.buildMergeProjectPlan(
-                ctx, input, ImmutableList.of(assignment), columns, "dest", false);
+                ctx, input, ImmutableList.of(assignment), columns, "dest", RowLevelAssignments.DEFAULT);
         Assertions.assertFalse(project.getProjects().get(2).anyMatch(e -> e instanceof Cast));
         Assertions.assertEquals(ImmutableList.of("dest", Column.ICEBERG_ROWID_COL),
                 ((UnboundSlot) project.getProjects().get(1)).getNameParts());
         EqualTo duplicate = new EqualTo(new UnboundSlot("C1"), new IntegerLiteral(2));
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> builder.buildMergeProjectPlan(ctx, input, ImmutableList.of(assignment, duplicate),
-                        columns, "dest", false));
+                        columns, "dest", RowLevelAssignments.DEFAULT));
         Assertions.assertTrue(error.getMessage().contains("Duplicate UPDATE assignment"));
     }
 
@@ -230,7 +231,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Column col2 = new Column("c2", ScalarType.createType(PrimitiveType.INT));
         List<Column> columns = Arrays.asList(col1, hidden, col2);
 
-        List<NamedExpression> selectItems = command.buildUpdateSelectItems(assignments, columns, "t", false);
+        List<NamedExpression> selectItems = command.buildUpdateSelectItems(
+                assignments, columns, "t", RowLevelAssignments.DEFAULT);
         Assertions.assertEquals(2, selectItems.size());
 
         boolean hasRowId = selectItems.stream()

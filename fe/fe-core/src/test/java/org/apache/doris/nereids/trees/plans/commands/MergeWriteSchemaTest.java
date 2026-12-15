@@ -100,7 +100,7 @@ class MergeWriteSchemaTest {
                 ImmutableList.of("operation", "locator", "id"),
                 ImmutableList.of(TinyIntType.INSTANCE, StringType.INSTANCE, IntegerType.INSTANCE),
                 ImmutableList.of(ImmutableList.of(new TinyIntLiteral((byte) 3), new UnboundSlot("locator"),
-                        new UnboundSlot("s", "id"))), true);
+                        new UnboundSlot("s", "id"))), new RowLevelAssignments(true, false));
         Assertions.assertTrue(output.get(2).child(0).child(1) instanceof Cast);
         Assertions.assertTrue(((Cast) output.get(2).child(0).child(1)).isStrict());
     }
