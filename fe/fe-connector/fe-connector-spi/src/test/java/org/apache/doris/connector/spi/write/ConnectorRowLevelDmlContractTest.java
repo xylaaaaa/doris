@@ -39,6 +39,8 @@ class ConnectorRowLevelDmlContractTest {
         Assertions.assertFalse(provider.requiresRowLevelWriteDistribution());
         Assertions.assertFalse(provider.requiresMergeMatchTracking());
         Assertions.assertFalse(provider.supportsMergeNotMatchedBySource());
+        Assertions.assertFalse(provider.requiresStrictRowLevelAssignments());
+        Assertions.assertFalse(provider.matchesRowLevelStructFieldsByName());
         Assertions.assertTrue(provider.getEvolvedMergeColumns(null, null, List.of()).isEmpty());
     }
 

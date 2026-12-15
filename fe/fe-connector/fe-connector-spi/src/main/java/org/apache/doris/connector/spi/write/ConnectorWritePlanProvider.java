@@ -245,6 +245,24 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
+     * Fail a selected UPDATE or MERGE assignment when its value cannot be converted to the
+     * target type, even when the session allows a failed cast to produce NULL. This applies
+     * to the assignment boundary, not to explicit casts inside the user's expression.
+     */
+    default boolean requiresStrictRowLevelAssignments() {
+        return false;
+    }
+
+    /**
+     * Match struct fields by logical name when assigning a value in UPDATE or MERGE.
+     * A positional cast could otherwise exchange two fields that happen to have the same type.
+     * This does not authorize adding or dropping fields.
+     */
+    default boolean matchesRowLevelStructFieldsByName() {
+        return false;
+    }
+
+    /**
      * Bind a MERGE that needs the source schema against the statement's pinned target. The source
      * columns describe same-name assignments eligible for explicit evolution, in source order.
      * A plain star action supplies an empty list and must leave the schema unchanged. Return the
