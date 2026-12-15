@@ -88,9 +88,9 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Position routing and MERGE planning on branch-deltalake. Majors 36-48 already
+        // Position routing and MERGE planning on branch-deltalake. Majors 36-49 already
         // identify other API surfaces on master and must not load against this one.
-        Assertions.assertEquals("49.0", version.getProperty("api.version"));
+        Assertions.assertEquals("50.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
