@@ -381,6 +381,31 @@ TEST_F(DeltaReaderTest, PhysicalChangeTypeUsesItsLiteralNameInEveryMappingMode) 
     }
 }
 
+TEST_F(DeltaReaderTest, ChangeFeedRejectsUnresolvedSplitSchema) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::NAME);
+    scan_params.__set_history_schema_info(
+            {schema(0, {schema_field("renamed", 7)}), schema(1, {schema_field("original", 7)})});
+    auto params = table_params(std::nullopt, 1);
+    params.__set_table_format_type("deltalake_cdf");
+    TDeltaLakeCdfDesc cdf;
+    cdf.__set_commit_version(2);
+    cdf.__set_commit_timestamp_millis(0);
+    params.deltalake_params.__set_cdf(cdf);
+    const auto reject = [&] {
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        const auto status = reader.prepare_split(split(params, "spark-cdf-update.parquet"));
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        EXPECT_NE(status.to_string().find("Delta file schema 1"), std::string::npos) << status;
+        ASSERT_TRUE(reader.close().ok());
+    };
+    // An older FE can lose the presence bit of current_schema_id during asynchronous splitting.
+    reject();
+    scan_params.__set_current_schema_id(0);
+    scan_params.history_schema_info.pop_back();
+    reject();
+}
+
 TEST_F(DeltaReaderTest, ChangeFeedConstantsUseSessionZoneOnlyForWallClockTimestamps) {
     auto& factory = DataTypeFactory::instance();
     for (auto type : {TYPE_DATETIMEV2, TYPE_TIMESTAMPTZ}) {
@@ -614,6 +639,26 @@ TEST_F(DeltaReaderTest, TimestampUsesSessionZoneForInt96MicrosAndMillis) {
         }
         ASSERT_TRUE(reader.close().ok());
     }
+}
+
+TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
+    scan_params.__set_enable_mapping_timestamp_tz(true);
+    state.set_timezone("America/Los_Angeles");
+    auto instant = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false, 0, 6);
+    columns = {typed_column(0, "time", instant)};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    const auto* file = "part-00000-bd889aef-417c-4493-b5f7-a9884ba4b247.c000.snappy.parquet";
+    ASSERT_TRUE(reader.prepare_split(split(table_params(), file)).ok());
+    bool eos = false;
+    ASSERT_TRUE(reader.create_next_reader(&eos).ok());
+    ASSERT_FALSE(eos);
+    // A DATETIMEV2 intermediate loses the offset in the repeated hour of a DST transition.
+    const auto& fields = reader._data_reader.file_schema;
+    ASSERT_EQ(fields.size(), 2);
+    ASSERT_EQ(fields[1].name, "time");
+    EXPECT_TRUE(remove_nullable(fields[1].type)->equals(*instant)) << fields[1].type->get_name();
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST_F(DeltaReaderTest, TimestampNtzPreservesWallClockAcrossSessionZones) {

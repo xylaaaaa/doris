@@ -893,6 +893,29 @@ TEST_F(VDeltaLakeMergeWriterTest, MoveInsertAndDeleteWithTrackedSurvivors) {
     check_mixed(false);
 }
 
+TEST_F(VDeltaLakeMergeWriterTest, FirstVectorAndDeleteEventsUseTheSamePositions) {
+    prepare(true, true, false);
+    target("old").__isset.existing_deletion_vector = false;
+    auto block = changes({{kDeleteOperation, 7, 7, "old"}, {kDeleteOperation, 18, 18, "old"}});
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto entries = reports();
+    ASSERT_EQ(2, entries.size());
+    auto event = std::ranges::find(entries, TDeltaLakeCommitEntryType::ADD_CDC_FILE,
+                                   &TDeltaLakeCommitData::entry_type);
+    ASSERT_NE(entries.end(), event);
+    std::vector<int64_t> deleted;
+    check_ids(*event, &deleted);
+    EXPECT_EQ((std::vector<int64_t> {7, 18}), deleted);
+    const auto& vector = event == entries.begin() ? entries.back() : entries.front();
+    verify(vector, {7, 18});
+    EXPECT_EQ(2, vector.affected_rows);
+    EXPECT_EQ(0, vector.updated_rows);
+}
+
 TEST_F(VDeltaLakeMergeWriterTest, SplitUpdateHalvesCanBeOwnedByDifferentWorkers) {
     prepare(true, false, false);
     auto after = changes({{kUpdateInsertOperation, 7, 107, "moved"}});

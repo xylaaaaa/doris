@@ -153,7 +153,8 @@ public:
         }
     }
 
-    Status append(const DeletionVector& rows, size_t frame_size, TDeltaLakeCommitData* report) {
+    Status append(const PortableDeletionVectorEncoder& encoder, size_t frame_size,
+                  TDeltaLakeCommitData* report) {
         // The target size is soft for a single frame. Neither offsets nor lengths may wrap i32.
         if (_output && _offset + static_cast<int64_t>(frame_size) > _target_size) {
             RETURN_IF_ERROR(finish());
@@ -172,14 +173,13 @@ public:
             _first = _reports.size();
         }
         std::vector<char> frame(frame_size);
-        encode_portable_deletion_vector_frame(rows, frame);
+        encoder.encode(frame);
         RETURN_IF_ERROR(_output->writer()->append(Slice(frame.data(), frame.size())));
         report->__set_entry_type(TDeltaLakeCommitEntryType::UPDATE_DELETION_VECTOR);
         report->__set_file_path(_output->commit_path());
         report->__set_dv_uuid_encoded(_encoded);
         report->__set_dv_offset(static_cast<int32_t>(_offset));
         report->__set_dv_size_in_bytes(static_cast<int32_t>(frame_size - 8));
-        report->__set_dv_cardinality(static_cast<int64_t>(rows.cardinality()));
         _offset += static_cast<int64_t>(frame.size());
         return Status::OK();
     }
@@ -498,9 +498,9 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         auto affected = static_cast<int64_t>(hits.cardinality());
         const auto updates = positions.updates;
         const auto deletes = affected - updates;
+        const bool read_deletes = _sink->change_data_feed_enabled && deletes > 0;
         std::shared_ptr<DeletionVector> new_deletes;
-        if (_sink->change_data_feed_enabled && deletes > 0 &&
-            (updates > 0 || source.__isset.existing_deletion_vector)) {
+        if (read_deletes && (updates > 0 || source.__isset.existing_deletion_vector)) {
             // Save exactly the new deletes before unioning the previous DV.
             new_deletes = std::make_shared<DeletionVector>(hits - positions.preimages);
         }
@@ -527,32 +527,38 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
             report.__set_updated_rows(updates);
             COUNTER_UPDATE(_updated, updates);
         }
-        const int64_t survivors = count - static_cast<int64_t>(hits.cardinality());
+        const auto merged_count = static_cast<int64_t>(hits.cardinality());
+        const int64_t survivors = count - merged_count;
+        const bool read_survivors = rewrite && survivors > 0;
+        // A delete-only MERGE on a file without a prior DV uses the same bitmap for CDC and
+        // the new DV. Finish all synchronous reads before the encoder takes ownership.
+        std::shared_ptr<DeletionVector> merged;
+        if (read_survivors || (read_deletes && !new_deletes)) {
+            merged = std::make_shared<DeletionVector>(std::move(hits));
+        }
+        using Image = VDeltaLakeCowWriter::Image;
+        if (read_survivors) {
+            RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, Image::SURVIVOR));
+        }
+        if (_sink->change_data_feed_enabled && updates > 0) {
+            auto before = std::make_shared<DeletionVector>(std::move(positions.preimages));
+            RETURN_IF_ERROR(
+                    cow->rewrite(source, std::move(before), updates, Image::UPDATE_PREIMAGE));
+        }
+        if (read_deletes) {
+            RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged, deletes,
+                                         Image::DELETE_ROW));
+        }
         if (rewrite || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
         } else {
-            hits.runOptimize();
+            auto& bitmap = merged ? *merged : hits;
+            bitmap.runOptimize();
+            const PortableDeletionVectorEncoder encoder(std::move(bitmap));
             size_t frame_size = 0;
-            RETURN_IF_ERROR(_frame_size(hits.getSizeInBytes(true), &frame_size));
-            RETURN_IF_ERROR(pack.append(hits, frame_size, &report));
-        }
-        if (cow) {
-            using Image = VDeltaLakeCowWriter::Image;
-            auto merged = std::make_shared<DeletionVector>(std::move(hits));
-            if (rewrite && survivors > 0) {
-                RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, Image::SURVIVOR));
-            }
-            if (_sink->change_data_feed_enabled && updates > 0) {
-                auto before = std::make_shared<DeletionVector>(std::move(positions.preimages));
-                RETURN_IF_ERROR(
-                        cow->rewrite(source, std::move(before), updates, Image::UPDATE_PREIMAGE));
-            }
-            if (_sink->change_data_feed_enabled && deletes > 0) {
-                // With no prior DV or updates, the exclusion bitmap also selects exactly
-                // the newly deleted rows. Share it across the two reads.
-                RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged, deletes,
-                                             Image::DELETE_ROW));
-            }
+            RETURN_IF_ERROR(_frame_size(encoder.bitmap_size(), &frame_size));
+            RETURN_IF_ERROR(pack.append(encoder, frame_size, &report));
+            report.__set_dv_cardinality(merged_count);
         }
         _reports.emplace_back(std::move(report));
         COUNTER_UPDATE(_rows, deletes);

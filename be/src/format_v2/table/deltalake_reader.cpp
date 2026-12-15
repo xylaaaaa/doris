@@ -92,7 +92,16 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
-            DORIS_CHECK(can_map_by_history_schema(_scan_params, _split_schema_id));
+            // Older FEs can lose the current schema ID when generating CDF splits concurrently.
+            // Reject an incomplete mapping: falling back to names can misread renamed columns.
+            if (!can_map_by_history_schema(_scan_params, _split_schema_id)) {
+                return Status::InvalidArgument(
+                        "Cannot resolve Delta file schema {} in scan parameters for {} "
+                        "(current schema ID set: {}, file schema found: {})",
+                        _split_schema_id, params.table_format_type,
+                        _scan_params != nullptr && _scan_params->__isset.current_schema_id,
+                        find_history_schema(_scan_params, _split_schema_id) != nullptr);
+            }
         }
     }
     RETURN_IF_ERROR(TableReader::prepare_split(options));
@@ -194,12 +203,15 @@ Status DeltaReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     const bool mapping_varbinary = _scan_params != nullptr &&
                                    _scan_params->__isset.enable_mapping_varbinary &&
                                    _scan_params->enable_mapping_varbinary;
-    // Spark's legacy INT96 timestamps are instants. Use the query timezone, independently
-    // of Hive's INT96 compatibility setting; timestamp_ntz keeps its Parquet wall-clock flag.
-    *reader = std::make_unique<parquet::ParquetReader>(
+    auto parquet_reader = std::make_unique<parquet::ParquetReader>(
             _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
             _global_rowid_context, mapping_timestamp_tz, mapping_varbinary,
             _runtime_state->timezone(), false, _parquet_profile_cache);
+    // Spark's Delta INT96 values are instants. In Los Angeles two instants can both be 01:30
+    // on a fall-back day. Decoding through DATETIMEV2 loses the offset before a predicate or
+    // DELETE rewrite sees it. TIMESTAMP_NTZ uses INT64 and retains its wall-clock annotation.
+    parquet_reader->set_int96_as_instant(true);
+    *reader = std::move(parquet_reader);
     return Status::OK();
 }
 
