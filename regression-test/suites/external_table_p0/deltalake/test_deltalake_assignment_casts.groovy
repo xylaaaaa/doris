@@ -22,6 +22,7 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
     def helpers = this.evaluate(new File(context.file.parentFile, "fixtures/delete_support.groovy"))
     def support = helpers.newInstance(delegate)
     support.filesystem("delta_casts", "m5_casts")
+    sql "set enable_strict_cast=false"
     support.withSpark("m5_casts") { reference, actions ->
         for (String mode in ["dv", "cow"]) {
             String table = "checked_${mode}"
@@ -47,6 +48,13 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
             test {
                 sql "update ${table} set n=label where id=1"
                 exception "parse number fail, string: 'bad'"
+            }
+            // FE folding must use the same checked conversion as a string read by the BE.
+            for (String fraction in ["1.98", ".77"]) {
+                test {
+                    sql "update ${table} set n='${fraction}' where id=1"
+                    exception "can't cast to INT in strict mode"
+                }
             }
             test {
                 sql """merge into ${table} t using ${source} s on t.id=s.id
