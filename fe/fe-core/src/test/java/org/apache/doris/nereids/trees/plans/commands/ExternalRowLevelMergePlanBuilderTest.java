@@ -208,8 +208,10 @@ public class ExternalRowLevelMergePlanBuilderTest {
                 ExternalRowLevelMergePlanBuilder builder = new ExternalRowLevelMergePlanBuilder(
                         ImmutableList.of("db", "t"), Optional.of("dest"), Optional.empty(), source,
                         BooleanLiteral.TRUE, ImmutableList.of(delete), ImmutableList.of());
-                List<NamedExpression> output = ((LogicalProject<?>) builder.buildMergePlan(ctx, table).child(0))
-                        .getProjects();
+                LogicalExternalRowLevelMergeSink<?> sink =
+                        (LogicalExternalRowLevelMergeSink<?>) builder.buildMergePlan(ctx, table);
+                Assertions.assertFalse(sink.isWritesDataFiles());
+                List<NamedExpression> output = ((LogicalProject<?>) sink.child(0)).getProjects();
                 Expression op = output.get(0);
                 Assertions.assertEquals(tracking && conditional, op.anyMatch(expr ->
                         isLiteral(expr, Byte.toString(MergeOperation.MATCH_ONLY_OPERATION_NUMBER))));
@@ -218,6 +220,10 @@ public class ExternalRowLevelMergePlanBuilderTest {
                 Assertions.assertTrue(output.get(1).anyMatch(expr -> expr instanceof UnboundSlot
                         && ((UnboundSlot) expr).getNameParts().equals(
                                 ImmutableList.of("dest", Column.ICEBERG_ROWID_COL))));
+                // The data slot stays in the sink layout but must not make the scan read dest.id.
+                Assertions.assertEquals(3, output.size());
+                Assertions.assertFalse(output.get(2).anyMatch(expr -> expr instanceof UnboundSlot
+                        && ((UnboundSlot) expr).getNameParts().equals(ImmutableList.of("dest", "id"))));
             }
         }
     }

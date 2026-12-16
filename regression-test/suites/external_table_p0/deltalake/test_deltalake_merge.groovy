@@ -143,8 +143,24 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
             when matched then update set n=s.n ${insert}"""
     qt_insert_rows "select * from insert_only order by id,n"
     qt_insert_history 'select version,operation,readVersion from `insert_only$history` order by version'
-    qt_delete_many_targets """merge into insert_only t using (select 2 id union all select 2) s
+    String deleteMany = """merge into insert_only t using (select 2 id union all select 2) s
             on t.id=s.id when matched then delete"""
+    // Match scan slots by their exact name. The sink keeps its typed output aliases.
+    explain {
+        verbose true
+        sql deleteMany
+        contains "col=__DORIS_ICEBERG_ROWID_COL__,"
+        notContains "col=n,"
+        notContains "col=p,"
+    }
+    explain {
+        verbose true
+        sql """merge into insert_only t using (select 2 id) s
+                on t.id=s.id when matched and t.n>20 then delete"""
+        contains "col=n,"
+        notContains "col=p,"
+    }
+    qt_delete_many_targets deleteMany
     qt_delete_rows "select * from insert_only order by id,n"
     test {
         sql """merge into insert_only t using (select 1 id) s on t.id=s.id

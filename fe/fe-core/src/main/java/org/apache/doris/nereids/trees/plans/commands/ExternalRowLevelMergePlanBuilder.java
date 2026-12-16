@@ -87,6 +87,7 @@ public class ExternalRowLevelMergePlanBuilder {
     private final List<MergeMatchedClause> matchedClauses;
     private final List<MergeNotMatchedClause> notMatchedClauses;
     private final List<MergeMatchedClause> notMatchedBySource;
+    private final boolean writesDataFiles;
 
     /**
      * constructor.
@@ -114,6 +115,9 @@ public class ExternalRowLevelMergePlanBuilder {
         this.matchedClauses = clauses.getMatched();
         this.notMatchedClauses = clauses.getNotMatched();
         this.notMatchedBySource = clauses.getNotMatchedBySource();
+        this.writesDataFiles = matchedClauses.stream().anyMatch(clause -> !clause.isDelete())
+                || notMatchedBySource.stream().anyMatch(clause -> !clause.isDelete())
+                || !notMatchedClauses.isEmpty();
     }
 
     private TableIf getTargetTable(ConnectContext ctx) {
@@ -183,7 +187,11 @@ public class ExternalRowLevelMergePlanBuilder {
             if (!column.isVisible() && !column.isReservedPassthrough()) {
                 continue;
             }
-            projection.add(operation == MergeOperation.MATCH_ONLY_OPERATION_NUMBER || schema.isNew(column)
+            // A delete-only position sink consumes the locator. Keep its output layout without
+            // pulling payload columns through the scan and join. ON and WHEN bind their own inputs.
+            boolean omitPayload = (!writesDataFiles && !column.isReservedPassthrough())
+                    || operation == MergeOperation.MATCH_ONLY_OPERATION_NUMBER || schema.isNew(column);
+            projection.add(omitPayload
                     ? new NullLiteral(DataType.fromCatalogType(column.getType())) : targetSlot(column.getName()));
         }
         return projection;
@@ -461,9 +469,7 @@ public class ExternalRowLevelMergePlanBuilder {
                 writeSchema.getWriteMetadataIdentity(),
                 schema.output(),
                 outputExprs,
-                matchedClauses.stream().anyMatch(clause -> !clause.isDelete())
-                        || notMatchedBySource.stream().anyMatch(clause -> !clause.isDelete())
-                        || !notMatchedClauses.isEmpty(),
+                writesDataFiles,
                 true,
                 Optional.empty(),
                 Optional.empty(),
