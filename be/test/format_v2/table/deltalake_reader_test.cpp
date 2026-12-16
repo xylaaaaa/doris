@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/consts.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -258,6 +260,72 @@ protected:
         }
     }
 
+    // Exercise the exact file-column layouts at the rewrite boundary without relying on
+    // Parquet's choice of nullability for a required BIGINT.
+    Status finalize_tracking(Block* block, int64_t base_id, std::initializer_list<Int64> ids,
+                             std::initializer_list<Int64> versions,
+                             std::initializer_list<UInt8> id_nulls = {},
+                             std::initializer_list<UInt8> version_nulls = {}) {
+        deltalake::DeltaReader reader;
+        columns.clear();
+        RETURN_IF_ERROR(init(&reader));
+        reader._data_reader.column_mapper = std::make_unique<ParquetColumnMapper>();
+        reader._rewrite_tracking =
+                deltalake::DeltaReader::RowTracking {"rid", "version", base_id, 7};
+        auto& file = reader._data_reader.block_template;
+        auto append = [&](const std::string& name, std::initializer_list<Int64> data,
+                          std::initializer_list<UInt8> nulls) {
+            auto values = ColumnInt64::create();
+            values->get_data().assign(data);
+            auto type = std::make_shared<DataTypeInt64>();
+            if (nulls.size() == 0) {
+                file.insert({std::move(values), type, name});
+            } else {
+                auto mask = ColumnUInt8::create();
+                mask->get_data().assign(nulls);
+                file.insert({ColumnNullable::create(std::move(values), std::move(mask)),
+                             make_nullable(type), name});
+            }
+            return file.columns() - 1;
+        };
+        reader._position_in_file_block = append("position", {0, 3, 8}, {});
+        reader._materialized_id = append("rid", ids, id_nulls);
+        reader._materialized_version = append("version", versions, version_nulls);
+        return reader.finalize_chunk(block, 3);
+    }
+
+    void project_position() {
+        auto column = typed_column(
+                -1, BeConsts::ICEBERG_ROWID_COL,
+                std::make_shared<DataTypeStruct>(DataTypes {std::make_shared<DataTypeString>(),
+                                                            std::make_shared<DataTypeInt64>()},
+                                                 Strings {"file_path", "row_position"}));
+        column.is_synthesized = true;
+        columns = {column};
+    }
+
+    void check_positions(deltalake::DeltaReader& reader, const std::string& log_path,
+                         const std::vector<int64_t>& expected) {
+        std::vector<int64_t> positions;
+        bool eos = false;
+        while (!eos) {
+            Block block;
+            block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+            auto status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& output =
+                    assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+            const auto& tuple = assert_cast<const ColumnStruct&>(output.get_nested_column());
+            const auto offsets = remove_nullable(tuple.get_column_ptr(1));
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ASSERT_FALSE(output.is_null_at(i));
+                EXPECT_EQ(log_path, tuple.get_column(0).get_data_at(i).to_string());
+                positions.push_back(offsets->get_int(i));
+            }
+        }
+        EXPECT_EQ(expected, positions);
+    }
+
     RuntimeProfile profile {"delta_test"};
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     TFileScanRangeParams scan_params;
@@ -338,6 +406,31 @@ TEST_F(DeltaReaderTest, PhysicalChangeTypeUsesItsLiteralNameInEveryMappingMode) 
     }
 }
 
+TEST_F(DeltaReaderTest, ChangeFeedRejectsUnresolvedSplitSchema) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::NAME);
+    scan_params.__set_history_schema_info(
+            {schema(0, {schema_field("renamed", 7)}), schema(1, {schema_field("original", 7)})});
+    auto params = table_params(std::nullopt, 1);
+    params.__set_table_format_type("deltalake_cdf");
+    TDeltaLakeCdfDesc cdf;
+    cdf.__set_commit_version(2);
+    cdf.__set_commit_timestamp_millis(0);
+    params.deltalake_params.__set_cdf(cdf);
+    const auto reject = [&] {
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        const auto status = reader.prepare_split(split(params, "spark-cdf-update.parquet"));
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        EXPECT_NE(status.to_string().find("Delta file schema 1"), std::string::npos) << status;
+        ASSERT_TRUE(reader.close().ok());
+    };
+    // An older FE can lose the presence bit of current_schema_id during asynchronous splitting.
+    reject();
+    scan_params.__set_current_schema_id(0);
+    scan_params.history_schema_info.pop_back();
+    reject();
+}
+
 TEST_F(DeltaReaderTest, ChangeFeedConstantsUseSessionZoneOnlyForWallClockTimestamps) {
     auto& factory = DataTypeFactory::instance();
     for (auto type : {TYPE_DATETIMEV2, TYPE_TIMESTAMPTZ}) {
@@ -386,6 +479,74 @@ TEST_F(DeltaReaderTest, ReadsSparkDataWithPartitionAndNoDeletionVector) {
         EXPECT_EQ(ids[i], i);
     }
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingDefaultsUsePhysicalPositionsAfterDeletes) {
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(4);
+    auto deleted = std::make_shared<DeletionVector>();
+    deleted->add(uint64_t {1});
+    deleted->add(uint64_t {7});
+    auto status =
+            reader.prepare_rewrite(split(table_params()), deleted, false,
+                                   deltalake::DeltaReader::RowTracking {"rid", "version", 100, 7});
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&reader, &rows);
+    std::vector<std::vector<std::string>> expected;
+    for (int id = 0; id < 50; ++id) {
+        if (id != 1 && id != 7) {
+            expected.push_back({std::to_string(id), std::to_string(100 + id), "7"});
+        }
+    }
+    EXPECT_EQ(expected, rows);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingUsesIndependentNullMapsAndOnlyChecksOverflowOnFallback) {
+    Block stored;
+    // Every physical position after the first would overflow if added to this base.
+    auto status = finalize_tracking(&stored, std::numeric_limits<int64_t>::max(), {10, 11, 12},
+                                    {20, 21, 22});
+    ASSERT_TRUE(status.ok()) << status;
+    Block mixed;
+    status = finalize_tracking(&mixed, 100, {10, -1, -1}, {-1, 21, -1}, {0, 1, 1}, {1, 0, 1});
+    ASSERT_TRUE(status.ok()) << status;
+    auto check = [](const Block& block, size_t index, const std::string& name,
+                    std::initializer_list<int64_t> expected) {
+        ASSERT_LT(index, block.columns());
+        const auto& entry = block.get_by_position(index);
+        EXPECT_EQ(name, entry.name);
+        const auto& column = entry.column;
+        ASSERT_FALSE(column->is_nullable());
+        ASSERT_EQ(expected.size(), column->size());
+        size_t i = 0;
+        for (int64_t value : expected) {
+            EXPECT_EQ(value, column->get_int(i++));
+        }
+    };
+    check(stored, 0, "rid", {10, 11, 12});
+    check(stored, 1, "version", {20, 21, 22});
+    check(mixed, 0, "rid", {10, 103, 108});
+    check(mixed, 1, "version", {7, 21, 7});
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingRejectsNegativeMaterializedValuesAndOverflow) {
+    Block bad_id;
+    auto status = finalize_tracking(&bad_id, 100, {10, -1, 12}, {20, 21, 22});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("Negative Delta tracking value for rid"));
+    Block bad_version;
+    status = finalize_tracking(&bad_version, 100, {10, 11, 12}, {20, -1, 22});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("Negative Delta tracking value for version"));
+    Block overflow;
+    status = finalize_tracking(&overflow, std::numeric_limits<int64_t>::max() - 7, {10, 11, 12},
+                               {20, 21, 22}, {0, 0, 1});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("Invalid Delta row ID at position 8"));
 }
 
 TEST_F(DeltaReaderTest, DiskAndInlineVectorsFilterIdenticallyAndResetBetweenSplits) {
@@ -573,6 +734,26 @@ TEST_F(DeltaReaderTest, TimestampUsesSessionZoneForInt96MicrosAndMillis) {
     }
 }
 
+TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
+    scan_params.__set_enable_mapping_timestamp_tz(true);
+    state.set_timezone("America/Los_Angeles");
+    auto instant = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false, 0, 6);
+    columns = {typed_column(0, "time", instant)};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    const auto* file = "part-00000-bd889aef-417c-4493-b5f7-a9884ba4b247.c000.snappy.parquet";
+    ASSERT_TRUE(reader.prepare_split(split(table_params(), file)).ok());
+    bool eos = false;
+    ASSERT_TRUE(reader.create_next_reader(&eos).ok());
+    ASSERT_FALSE(eos);
+    // A DATETIMEV2 intermediate loses the offset in the repeated hour of a DST transition.
+    const auto& fields = reader._data_reader.file_schema;
+    ASSERT_EQ(fields.size(), 2);
+    ASSERT_EQ(fields[1].name, "time");
+    EXPECT_TRUE(remove_nullable(fields[1].type)->equals(*instant)) << fields[1].type->get_name();
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(DeltaReaderTest, TimestampNtzPreservesWallClockAcrossSessionZones) {
     columns = {typed_column(0, "tsntz", std::make_shared<DataTypeDateTimeV2>(6))};
     for (const auto* zone : {"UTC", "Asia/Shanghai", "America/Los_Angeles"}) {
@@ -666,6 +847,59 @@ TEST_F(DeltaReaderTest, DeletionVectorsUseFileGlobalPositionsAcrossByteRanges) {
         read(&reader, &changed_ids);
     }
     EXPECT_EQ(changed_ids, (std::vector<std::optional<int64_t>> {7, 14}));
+    ASSERT_TRUE(reader.close().ok());
+
+    // A position-only DELETE does not read a user column to carry row counts.
+    project_position();
+    deltalake::DeltaReader target;
+    ASSERT_TRUE(init(&target).ok());
+    target.set_batch_size(2);
+    for (int group = metadata->num_row_groups() - 1; group >= 0; --group) {
+        const auto chunk = metadata->RowGroup(group)->ColumnChunk(0);
+        auto params = table_params(disk_dv(2));
+        params.__set_table_format_type("deltalake_delete");
+        const std::string log_path = "p=a%2Fb/part%20one.parquet";
+        params.deltalake_params.__set_original_file_path(log_path);
+        auto options = split(params, path.c_str());
+        options.current_range.__set_start_offset(chunk->data_page_offset());
+        options.current_range.__set_size(chunk->total_compressed_size());
+        ASSERT_TRUE(target.prepare_split(options).ok());
+        std::vector<int64_t> expected;
+        for (int64_t id = 5 * group; id < 5 * (group + 1); ++id) {
+            if (id != 0 && id != 7 && id != 14) {
+                expected.push_back(id);
+            }
+        }
+        check_positions(target, log_path, expected);
+    }
+    ASSERT_TRUE(target.close().ok());
+}
+
+TEST_F(DeltaReaderTest, DeleteLocatorRequiresLogPathAndResetsAcrossFiles) {
+    project_position();
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(3);
+    std::vector<int64_t> expected(50);
+    std::iota(expected.begin(), expected.end(), 0);
+    for (const auto* log_path : {"p=a%20b/one.parquet", "p=a%2520b/two.parquet"}) {
+        auto params = table_params();
+        params.__set_table_format_type("deltalake_delete");
+        params.deltalake_params.__set_original_file_path(log_path);
+        ASSERT_TRUE(reader.prepare_split(split(params)).ok());
+        check_positions(reader, log_path, expected);
+    }
+    auto bad = table_params();
+    bad.__set_table_format_type("deltalake_delete");
+    auto status = reader.prepare_split(split(bad));
+    if (status.ok()) {
+        bool eos = false;
+        Block block;
+        block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+        status = reader.get_block(&block, &eos);
+    }
+    EXPECT_NE(status.to_string().find("Missing Delta DELETE log path"), std::string::npos)
+            << status;
     ASSERT_TRUE(reader.close().ok());
 }
 

@@ -18,7 +18,12 @@
 #include "format_v2/table/deltalake_reader.h"
 
 #include <algorithm>
+#include <limits>
 
+#include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_number.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -54,10 +59,20 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
+        _rewrite_tracking.reset();
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
-            DORIS_CHECK(can_map_by_history_schema(_scan_params, _split_schema_id));
+            // Older FEs can lose the current schema ID when generating CDF splits concurrently.
+            // Reject an incomplete mapping: falling back to names can misread renamed columns.
+            if (!can_map_by_history_schema(_scan_params, _split_schema_id)) {
+                return Status::InvalidArgument(
+                        "Cannot resolve Delta file schema {} in scan parameters for {} "
+                        "(current schema ID set: {}, file schema found: {})",
+                        _split_schema_id, params.table_format_type,
+                        _scan_params != nullptr && _scan_params->__isset.current_schema_id,
+                        find_history_schema(_scan_params, _split_schema_id) != nullptr);
+            }
         }
     }
     RETURN_IF_ERROR(TableReader::prepare_split(options));
@@ -110,6 +125,18 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
     return Status::OK();
 }
 
+Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
+                                    std::shared_ptr<DeletionVector> positions, bool keep_only,
+                                    std::optional<RowTracking> tracking) {
+    // The new split resets the previous predicate. get_block() opens the Parquet reader
+    // lazily, so install this private union before it builds the position predicate.
+    RETURN_IF_ERROR(prepare_split(options));
+    _deletion_vector = std::move(positions);
+    _deletion_vector_keep_only = keep_only;
+    _rewrite_tracking = std::move(tracking);
+    return Status::OK();
+}
+
 TableColumnMappingMode DeltaReader::mapping_mode() const {
     // Both mapped modes use table IDs internally. NAME obtains file-side IDs by physical name,
     // while ID uses the ones in the Parquet footer.
@@ -147,12 +174,15 @@ Status DeltaReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     const bool mapping_varbinary = _scan_params != nullptr &&
                                    _scan_params->__isset.enable_mapping_varbinary &&
                                    _scan_params->enable_mapping_varbinary;
-    // Spark's legacy INT96 timestamps are instants. Use the query timezone, independently
-    // of Hive's INT96 compatibility setting; timestamp_ntz keeps its Parquet wall-clock flag.
-    *reader = std::make_unique<parquet::ParquetReader>(
+    auto parquet_reader = std::make_unique<parquet::ParquetReader>(
             _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
             _global_rowid_context, mapping_timestamp_tz, mapping_varbinary,
             _runtime_state->timezone(), false, _parquet_profile_cache);
+    // Spark's Delta INT96 values are instants. In Los Angeles two instants can both be 01:30
+    // on a fall-back day. Decoding through DATETIMEV2 loses the offset before a predicate or
+    // DELETE rewrite sees it. TIMESTAMP_NTZ uses INT64 and retains its wall-clock annotation.
+    parquet_reader->set_int96_as_instant(true);
+    *reader = std::move(parquet_reader);
     return Status::OK();
 }
 
@@ -211,6 +241,135 @@ void DeltaReader::configure_mapper_options(TableColumnMapperOptions* options) co
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     file_request->variant_schema_overrides = _variant_schema_overrides;
+    _row_id_output.reset();
+    if (_rewrite_tracking) {
+        // Materialized lineage has physical names from the log and no mapping IDs, even
+        // on an ID-mapped table. Read the two leaves directly by file-local ordinal.
+        auto bind = [&](const std::string& name, std::optional<size_t>* index) -> Status {
+            index->reset();
+            for (const auto& field : _data_reader.file_schema) {
+                if (field.column_type != ColumnType::DATA_COLUMN || field.name != name) {
+                    continue;
+                }
+                if (index->has_value() ||
+                    remove_nullable(field.type)->get_primitive_type() != TYPE_BIGINT) {
+                    return Status::DataQualityError("Invalid Delta materialized tracking column {}",
+                                                    name);
+                }
+                const auto id = LocalColumnId(field.local_id);
+                _append_file_scan_column(file_request, id, &file_request->non_predicate_columns);
+                *index = file_request->local_positions.at(id).value();
+            }
+            return Status::OK();
+        };
+        RETURN_IF_ERROR(bind(_rewrite_tracking->id_name, &_materialized_id));
+        RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
+        const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
+        _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
+        _position_in_file_block = file_request->local_positions.at(position).value();
+        return Status::OK();
+    }
+    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    if (!delta.__isset.original_file_path) {
+        if (_current_file_range_desc.table_format_params.table_format_type == "deltalake_delete") {
+            return Status::InvalidArgument("Missing Delta DELETE log path for {}",
+                                           _current_file_range_desc.path);
+        }
+        return Status::OK();
+    }
+    const auto& mappings = _data_reader.column_mapper->mappings();
+    for (size_t i = 0; i < mappings.size(); ++i) {
+        if (mappings[i].virtual_column_type == TableVirtualColumnType::ICEBERG_ROWID) {
+            _row_id_output = i;
+            break;
+        }
+    }
+    if (!_row_id_output || delta.original_file_path.empty()) {
+        return Status::InvalidArgument("Invalid Delta DELETE row locator for {}",
+                                       _current_file_range_desc.path);
+    }
+    // A DV predicate may already own this file-local column. Reuse its position so that
+    // physical offsets survive row-group pruning, page skipping and the deletion filter.
+    const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
+    _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
+    _position_in_file_block = file_request->local_positions.at(position).value();
+    return Status::OK();
+}
+
+Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
+    RETURN_IF_ERROR(TableReader::finalize_chunk(block, rows));
+    if (!_rewrite_tracking) {
+        return Status::OK();
+    }
+    const Block& file = _data_reader.block_template;
+    const auto& positions =
+            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column)
+                    .get_data();
+    const auto& tracking = *_rewrite_tracking;
+    auto append = [&](const std::string& name, std::optional<size_t> index, bool row_id) -> Status {
+        const uint8_t* null_map = nullptr;
+        const int64_t* stored = nullptr;
+        if (index) {
+            const IColumn& old = *file.get_by_position(*index).column;
+            const IColumn& nested = peel_nullable(old, 0, &null_map);
+            stored = assert_cast<const ColumnInt64&>(nested).get_data().data();
+        }
+        auto values = ColumnInt64::create();
+        auto& output = values->get_data();
+        output.resize(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            int64_t value;
+            if (stored != nullptr && (null_map == nullptr || !null_map[i])) {
+                value = stored[i];
+            } else if (row_id) {
+                const int64_t pos = positions[i];
+                if (pos < 0 || pos > std::numeric_limits<int64_t>::max() - tracking.base_id) {
+                    return Status::DataQualityError("Invalid Delta row ID at position {}", pos);
+                }
+                value = tracking.base_id + pos;
+            } else {
+                value = tracking.default_version;
+            }
+            if (value < 0) {
+                return Status::DataQualityError("Negative Delta tracking value for {}", name);
+            }
+            output[i] = value;
+        }
+        block->insert({std::move(values), std::make_shared<DataTypeInt64>(), name});
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(append(tracking.id_name, _materialized_id, true));
+    return append(tracking.version_name, _materialized_version, false);
+}
+
+Status DeltaReader::materialize_virtual_columns(Block* block) {
+    if (!_row_id_output) {
+        return Status::OK();
+    }
+    const auto& positions = assert_cast<const ColumnInt64&>(
+            *_data_reader.block_template.get_by_position(_position_in_file_block).column);
+    const size_t rows = block->rows();
+    DORIS_CHECK(positions.size() == rows);
+    auto column = block->get_by_position(*_row_id_output).type->create_column();
+    auto* nullable = check_and_get_column<ColumnNullable>(column.get());
+    auto& row_id = assert_cast<ColumnStruct&>(nullable != nullptr ? nullable->get_nested_column()
+                                                                  : *column);
+    DORIS_CHECK(row_id.tuple_size() == 2);
+    const auto& path =
+            _current_file_range_desc.table_format_params.deltalake_params.original_file_path;
+    auto& files = row_id.get_column(0);
+    auto& offsets = row_id.get_column(1);
+    files.reserve(rows);
+    offsets.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        files.insert_data(path.data(), path.size());
+        const int64_t offset = positions.get_element(i);
+        offsets.insert_data(reinterpret_cast<const char*>(&offset), sizeof(offset));
+    }
+    if (nullable != nullptr) {
+        nullable->get_null_map_data().resize_fill(rows, 0);
+    }
+    block->replace_by_position(*_row_id_output, std::move(column));
     return Status::OK();
 }
 
@@ -230,8 +389,10 @@ Status DeltaReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_de
 
 Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
                                              DeleteFileDesc* desc) {
-    DORIS_CHECK(dv.__isset.size_in_bytes);
-    DORIS_CHECK(dv.__isset.cardinality);
+    if (!dv.__isset.size_in_bytes || !dv.__isset.cardinality ||
+        dv.__isset.inline_data == dv.__isset.path || (dv.__isset.path && dv.path.empty())) {
+        return Status::DataQualityError("Missing or conflicting Delta deletion vector fields");
+    }
     if (dv.cardinality < 0) {
         return Status::DataQualityError("Delta deletion vector cardinality is negative: {}",
                                         dv.cardinality);
@@ -242,7 +403,6 @@ Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc&
     desc->format = DeleteFileDesc::Format::DELTA;
     desc->expected_cardinality = static_cast<uint64_t>(dv.cardinality);
     if (dv.__isset.inline_data) {
-        DORIS_CHECK(!dv.__isset.path);
         if (dv.inline_data.size() != static_cast<size_t>(dv.size_in_bytes)) {
             return Status::DataQualityError(
                     "Inline Delta deletion vector size mismatch, expected: {}, actual: {}",
@@ -254,7 +414,6 @@ Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc&
         // performing I/O. Binary strings, including embedded NULs, are valid KV-cache keys.
         desc->key = "deltalake_dv_inline_" + dv.inline_data;
     } else {
-        DORIS_CHECK(dv.__isset.path);
         desc->path = dv.path;
         desc->start_offset = dv.__isset.offset ? dv.offset : 0;
         desc->size = static_cast<int64_t>(bytes_read);

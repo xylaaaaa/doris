@@ -17,15 +17,29 @@
 
 #pragma once
 
+#include <optional>
+
 #include "format_v2/table_reader.h"
 
 namespace doris::format::deltalake {
 
 class DeltaReader final : public TableReader {
 public:
+    struct RowTracking {
+        std::string id_name;
+        std::string version_name;
+        int64_t base_id;
+        int64_t default_version;
+    };
+
     ~DeltaReader() override = default;
     bool uses_field_id_access_paths() const override { return false; }
     Status prepare_split(const SplitReadOptions& options) override;
+    Status prepare_rewrite(const SplitReadOptions& options,
+                           std::shared_ptr<DeletionVector> positions, bool keep_only,
+                           std::optional<RowTracking> tracking);
+    static Status describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
+                                           DeleteFileDesc* desc);
 
 protected:
     Status create_file_reader(std::unique_ptr<FileReader>* reader) override;
@@ -34,13 +48,18 @@ protected:
     bool _should_enable_condition_cache(const FileScanRequest& file_request) const override;
     Status annotate_file_schema(std::vector<ColumnDefinition>* file_schema) override;
     Status customize_file_scan_request(FileScanRequest* file_request) override;
+    Status materialize_virtual_columns(Block* table_block) override;
+    Status finalize_chunk(Block* block, size_t rows) override;
     Status _parse_deletion_vector_file(const TTableFormatFileDesc& t_desc, DeleteFileDesc* desc,
                                        bool* has_delete_file) override;
 
 private:
-    static Status describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
-                                           DeleteFileDesc* desc);
     int64_t _split_schema_id = -1;
+    std::optional<size_t> _row_id_output;
+    std::optional<RowTracking> _rewrite_tracking;
+    std::optional<size_t> _materialized_id;
+    std::optional<size_t> _materialized_version;
+    size_t _position_in_file_block = 0;
     std::vector<LocalColumnIndex> _variant_schema_overrides;
 };
 
