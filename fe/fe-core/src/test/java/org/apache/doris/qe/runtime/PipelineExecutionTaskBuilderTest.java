@@ -53,6 +53,8 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -62,13 +64,13 @@ import java.util.Map;
 import java.util.Set;
 
 class PipelineExecutionTaskBuilderTest {
-    @Test
-    void sinkCapabilityMustCoverIndependentScanWorkers() {
+    @ParameterizedTest
+    @ValueSource(strings = {"deltalake-delete-cow-v2", "deltalake-merge", "deltalake-merge-v3"})
+    void sinkCapabilityMustCoverIndependentScanWorkers(String capability) {
         Backend scan = Mockito.mock(Backend.class);
         Backend sink = Mockito.mock(Backend.class);
         Mockito.when(scan.getId()).thenReturn(1L);
         Mockito.when(sink.getId()).thenReturn(2L);
-        String capability = "deltalake-delete";
         TDataSink output = new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK);
         TPipelineFragmentParamsList write = createFragmentParamsList(1);
         write.getParamsList().get(0).setFragment(new TPlanFragment().setOutputSink(output));
@@ -78,6 +80,9 @@ class PipelineExecutionTaskBuilderTest {
         PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers);
         output.setRequiredWorkerCapability(capability);
         Mockito.when(sink.getConnectorCapabilities()).thenReturn(Set.of(capability));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
+        Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of("deltalake-delete-dv", "deltalake-merge-v2"));
         Assertions.assertThrows(IllegalStateException.class,
                 () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
         Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of(capability));

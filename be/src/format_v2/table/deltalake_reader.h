@@ -35,9 +35,11 @@ public:
     ~DeltaReader() override = default;
     bool uses_field_id_access_paths() const override { return false; }
     Status prepare_split(const SplitReadOptions& options) override;
+    // A rewrite can request physical file offsets as an extra BIGINT after the projected
+    // columns. The returned block owns the reference even across EOF and split reset.
     Status prepare_rewrite(const SplitReadOptions& options,
                            std::shared_ptr<DeletionVector> positions, bool keep_only,
-                           std::optional<RowTracking> tracking);
+                           std::optional<RowTracking> tracking, bool append_positions);
     static Status describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
                                            DeleteFileDesc* desc);
 
@@ -57,6 +59,7 @@ private:
     int64_t _split_schema_id = -1;
     std::optional<size_t> _row_id_output;
     std::optional<RowTracking> _rewrite_tracking;
+    bool _append_rewrite_positions = false;
     std::optional<size_t> _materialized_id;
     std::optional<size_t> _materialized_version;
     size_t _position_in_file_block = 0;

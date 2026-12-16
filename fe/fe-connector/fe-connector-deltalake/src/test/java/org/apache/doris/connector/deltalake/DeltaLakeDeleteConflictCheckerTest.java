@@ -20,6 +20,7 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison.Operator;
@@ -123,6 +124,10 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
     }
 
     private void seed(boolean tracking) throws Exception {
+        seed(tracking, WriteOperation.DELETE);
+    }
+
+    private void seed(boolean tracking, WriteOperation operation) throws Exception {
         DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
                 DataLayoutSpec.partitioned(List.of(new Column("p"))),
                 tracking ? Map.of("delta.enableRowTracking", "true") : Map.of(), null);
@@ -133,7 +138,7 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         }
         base = latest();
         handle = new DeltaLakeTableHandle("db", "test", base);
-        scan = DeltaLakeStatementScope.beginDelete(session, handle, runtime, base);
+        scan = DeltaLakeStatementScope.beginRowChange(session, handle, runtime, base, operation);
         DeltaLakeStatementScope.recordRead(session, handle, runtime);
         scan.complete(Map.of(A, target(A)), filter("a"));
     }
@@ -149,10 +154,10 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
     }
 
     private DeltaLakeConnectorTransaction rewrite(Snapshot snapshot) throws Exception {
-        var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, scan.candidates(), 0,
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, scan.candidates(), 0,
                 DeltaLakeWriteSchema.from(base), false);
         var txn = new DeltaLakeConnectorTransaction(10, runtime, QUERY);
-        txn.beginRowDelete(snapshot, null,
+        txn.beginRowChange(snapshot, null,
                 new DeltaLakeUnityCatalog.WriteStorage(runtime.engine, runtime.fileIO(), Map.of()), scan,
                 DeltaLakeStatementScope.readFence(session, handle, runtime), reports, invalidations::incrementAndGet);
         txn.addCommitData(serialize(new TDeltaLakeCommitData().setReferencedDataFilePath(A)
@@ -187,6 +192,39 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(1, actions(4, "remove").size());
         Assertions.assertEquals(A, actions(4, "remove").get(0).get("path").asText());
         Assertions.assertEquals(1, actions(4, "commitInfo").get(0).get("readVersion").asLong());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void updateValidatesTheOriginalReadPartitionBeforeReusingPostimages(boolean overlap) throws Exception {
+        seed(false, WriteOperation.UPDATE);
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, scan.candidates(), 0,
+                DeltaLakeWriteSchema.from(base), false, WriteOperation.UPDATE, false);
+        var txn = new DeltaLakeConnectorTransaction(11, runtime, QUERY);
+        txn.beginRowChange(base, null, new DeltaLakeUnityCatalog.WriteStorage(
+                runtime.engine, runtime.fileIO(), Map.of()), scan,
+                DeltaLakeStatementScope.readFence(session, handle, runtime), reports, invalidations::incrementAndGet);
+        txn.addCommitData(serialize(new TDeltaLakeCommitData().setReferencedDataFilePath(A)
+                .setEntryType(TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE)
+                .setSourceNumRecords(2).setAffectedRows(1).setUpdatedRows(1)));
+        txn.addCommitData(serialize(data("p=a/" + name(QUERY, 1), List.of("a"))
+                .setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE).setReferencedDataFilePath(A)));
+        txn.addCommitData(serialize(data("p=b/" + name(QUERY, 2), List.of("b"))
+                .setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE).setUpdatedRows(1)));
+        if (overlap) {
+            log(2, info(2), add("p=a/phantom.parquet", "a", true));
+            var error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(error.getMessage().contains("UPDATE conflicts with version 2"), error.getMessage());
+            Assertions.assertFalse(Files.exists(version(3)));
+            Assertions.assertFalse(Files.exists(table.resolve("p=b/" + name(QUERY, 2))));
+        } else {
+            log(2, info(2), add(OTHER, "b", true));
+            txn.commit();
+            Assertions.assertEquals(1, txn.getUpdateCnt());
+            Assertions.assertEquals(2, actions(3, "add").size());
+            Assertions.assertEquals(1, actions(3, "commitInfo").get(0).get("readVersion").asLong());
+            Assertions.assertEquals("UPDATE", actions(3, "commitInfo").get(0).get("operation").asText());
+        }
     }
 
     @ParameterizedTest
@@ -350,7 +388,8 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         ((ObjectNode) metadata.get("configuration")).put("delta.isolationLevel", "WriteSerializable");
         log(3, Map.of("metaData", metadata));
         var failure = Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaKernelCompat.validateDelete(latest(), DeltaLakeCatalogType.FILESYSTEM));
+                () -> DeltaKernelCompat.validateRowChange(latest(), DeltaLakeCatalogType.FILESYSTEM,
+                        WriteOperation.DELETE));
         Assertions.assertTrue(failure.getMessage().contains("isolation level"));
         Assertions.assertFalse(Files.exists(version(4)));
     }
