@@ -499,26 +499,33 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         const auto updates = positions.updates;
         const auto deletes = affected - updates;
         const bool cdf = _sink->change_data_feed_enabled;
-        std::shared_ptr<DeletionVector> changed;
+        DeletionVector previous;
+        uint64_t old_count = 0;
+        auto merge_previous = [&](DeletionVector& bitmap) {
+            // A single new hit can retire a row in a file with millions of old deletes.
+            // Reuse the larger set and release the other before reading or encoding.
+            if (old_count > static_cast<uint64_t>(affected)) {
+                bitmap.swap(previous);
+            }
+            bitmap |= previous;
+            previous.clear();
+        };
         if (source.__isset.existing_deletion_vector) {
-            DeletionVector previous;
             RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
                                               _profile, &context.io_ctx, &previous));
             if (!previous.isEmpty() && previous.maximum() >= static_cast<uint64_t>(count)) {
                 return Status::DataQualityError(
                         "Delta DELETE existing vector outside {} rows in {}", count, path);
             }
-            auto old_count = previous.cardinality();
+            old_count = previous.cardinality();
+            // With CDC we need both sets: exclude the old DV at the reader, then split off
+            // the new hits as events. Removing any old position from hits proves an overlap.
             if (cdf) {
-                // CDC must see only this statement's hits. Reuse the old bitmap for the union
-                // so an already deleted position never produces a second change event.
-                changed = std::make_shared<DeletionVector>(std::move(hits));
-                hits = std::move(previous);
-                hits |= *changed;
+                hits -= previous;
             } else {
-                hits |= previous;
+                merge_previous(hits);
             }
-            if (hits.cardinality() != old_count + affected) {
+            if (hits.cardinality() != (cdf ? 0 : old_count) + affected) {
                 return Status::DataQualityError("Delta DELETE overlaps the existing vector in {}",
                                                 path);
             }
@@ -531,25 +538,31 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
             report.__set_updated_rows(updates);
             COUNTER_UPDATE(_updated, updates);
         }
-        const auto merged_count = static_cast<int64_t>(hits.cardinality());
+        const auto merged_count = affected + static_cast<int64_t>(old_count);
         const int64_t survivors = count - merged_count;
         const bool read_survivors = rewrite && survivors > 0;
-        // Without a prior DV, CDC can borrow the merged bitmap until the encoder takes ownership.
-        std::shared_ptr<DeletionVector> merged;
-        if (read_survivors || (cdf && !changed)) {
-            merged = std::make_shared<DeletionVector>(std::move(hits));
-        }
-        if (read_survivors) {
-            RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, nullptr));
-        }
+        std::shared_ptr<DeletionVector> changed;
         if (cdf) {
-            RETURN_IF_ERROR(cow->rewrite(source, changed ? changed : merged, affected,
-                                         &positions.preimages));
+            changed = std::make_shared<DeletionVector>(std::move(hits));
+        }
+        if (read_survivors || cdf) {
+            std::shared_ptr<DeletionVector> excluded;
+            if (read_survivors) {
+                excluded = std::make_shared<DeletionVector>(std::move(cdf ? previous : hits));
+            }
+            RETURN_IF_ERROR(cow->rewrite(source, {.survivors = rewrite ? survivors : 0,
+                                                  .excluded = std::move(excluded),
+                                                  .changes = changed,
+                                                  .preimages = positions.preimages}));
         }
         if (rewrite || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
         } else {
-            auto& bitmap = merged ? *merged : hits;
+            auto& bitmap = changed ? *changed : hits;
+            // The CDC reader has closed. Only now may its selection become the new DV.
+            if (changed && old_count > 0) {
+                merge_previous(bitmap);
+            }
             bitmap.runOptimize();
             const PortableDeletionVectorEncoder encoder(std::move(bitmap));
             size_t frame_size = 0;

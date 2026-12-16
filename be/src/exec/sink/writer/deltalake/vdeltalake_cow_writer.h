@@ -45,11 +45,17 @@ struct VDeltaLakeCowWriter {
     DorisVector<TDeltaLakeCommitData>& reports;
     DorisVector<std::function<void()>>& cleanups;
 
-    // A survivor rewrite excludes positions. CDC keeps positions and labels each one using
-    // the update subset (empty for a pure delete). Both bitmaps live through this synchronous call.
-    Status rewrite(const TDeltaLakeDeleteTargetFile& source,
-                   std::shared_ptr<DeletionVector> positions, int64_t expected_rows,
-                   const DeletionVector* preimages);
+    struct Rows {
+        int64_t survivors;
+        // A survivor scan skips old deletes. Without CDC it also skips the new changes.
+        std::shared_ptr<DeletionVector> excluded;
+        // CDC-only reads select just these positions. A combined scan splits them out
+        // of the live rows. The update subset is borrowed for this synchronous call.
+        std::shared_ptr<DeletionVector> changes;
+        const DeletionVector& preimages;
+    };
+
+    Status rewrite(const TDeltaLakeDeleteTargetFile& source, const Rows& rows);
 };
 
 } // namespace doris

@@ -790,7 +790,7 @@ protected:
         auto* scan = profile.get_child("DeltaRewriteScan");
         ASSERT_NE(nullptr, scan);
         ASSERT_NE(nullptr, scan->get_counter("FileNum"));
-        EXPECT_EQ(vectors ? 1 : 2, scan->get_counter("FileNum")->value());
+        EXPECT_EQ(1, scan->get_counter("FileNum")->value());
         auto* images = profile.get_child("DeltaNewRows");
         ASSERT_NE(nullptr, images);
         EXPECT_EQ(4, images->get_counter("WriteFileCount")->value());
@@ -948,6 +948,90 @@ TEST_F(VDeltaLakeMergeWriterTest, MixedBeforeImagesRollWithPerFileUpdateCounts) 
     EXPECT_TRUE(expected.empty());
 }
 
+TEST_F(VDeltaLakeMergeWriterTest, RewriteSplitsFullEmptyAndMixedBatchesAndCleansBothStreams) {
+    prepare(false, true, true);
+    target("old").__isset.existing_deletion_vector = false;
+    sink->__set_target_file_size_bytes(1);
+    // The reader returns eight rows per batch. Retire the first batch, keep the next,
+    // then split batches across the data and CDC writers, including the final two rows.
+    std::vector<Action> actions;
+    std::set<int64_t> survivors;
+    std::set<int64_t> changed;
+    for (int64_t i = 0; i < 50; ++i) {
+        if (i < 8 || (i >= 16 && i % 2 == 0)) {
+            actions.push_back(
+                    {i % 3 == 0 ? kDeleteOperation : kUpdateDeleteOperation, i, i, "old"});
+            changed.insert(i);
+        } else {
+            survivors.insert(i);
+        }
+    }
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    writer.defer_file_cleanup_until_outer_close();
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto batch = changes(actions);
+    ASSERT_TRUE(writer.write_prepared_block(batch).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto* scan = profile.get_child("DeltaRewriteScan");
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->get_counter("FileNum"));
+    EXPECT_EQ(1, scan->get_counter("FileNum")->value());
+    int events = 0;
+    int data = 0;
+    for (const auto& report : reports()) {
+        if (report.entry_type == TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE) {
+            EXPECT_EQ(actions.size(), report.affected_rows);
+            continue;
+        }
+        const bool cdc = report.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE;
+        std::vector<int64_t> ids;
+        check_ids(report, &ids);
+        EXPECT_FALSE(ids.empty());
+        int64_t updates = 0;
+        for (auto id : ids) {
+            EXPECT_EQ(1, (cdc ? changed : survivors).erase(id));
+            updates += id % 3 != 0;
+        }
+        if (cdc) {
+            ++events;
+            EXPECT_EQ(updates, report.updated_rows);
+        } else {
+            ++data;
+            EXPECT_FALSE(report.__isset.updated_rows);
+        }
+    }
+    EXPECT_TRUE(changed.empty());
+    EXPECT_TRUE(survivors.empty());
+    EXPECT_GT(events, 1);
+    EXPECT_GT(data, 1);
+    writer.finish_deferred_file_cleanup(Status::Cancelled("after both streams closed"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(parquet));
+    for (auto& file : std::filesystem::recursive_directory_iterator(root)) {
+        EXPECT_FALSE(file.is_regular_file()) << file.path();
+    }
+}
+
+TEST_F(VDeltaLakeMergeWriterTest, ReclaimsBothRolledOutputsOnSurvivorCountMismatch) {
+    prepare(false, true, true);
+    // The file has 50 physical rows. Position zero is already deleted. Both streams
+    // roll before the final count check discovers the extra row in the source metadata.
+    target("old", 51);
+    sink->__set_target_file_size_bytes(1);
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto batch = changes({{kUpdateDeleteOperation, 1, 1, "old"},
+                          {kDeleteOperation, 17, 17, "old"},
+                          {kUpdateDeleteOperation, 49, 49, "old"}});
+    ASSERT_TRUE(writer.write_prepared_block(batch).ok());
+    auto status = writer.close(Status::OK());
+    EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("46 survivors and 3 events, expected 47 and 3"))
+            << status;
+    expect_no_output();
+}
+
 TEST_F(VDeltaLakeMergeWriterTest, FirstVectorAndDeleteEventsUseTheSamePositions) {
     prepare(true, true, false);
     target("old").__isset.existing_deletion_vector = false;
@@ -969,6 +1053,34 @@ TEST_F(VDeltaLakeMergeWriterTest, FirstVectorAndDeleteEventsUseTheSamePositions)
     verify(vector, {7, 18});
     EXPECT_EQ(2, vector.affected_rows);
     EXPECT_EQ(0, vector.updated_rows);
+}
+
+TEST_F(VDeltaLakeMergeWriterTest, LargerExistingVectorDoesNotLeakOldDeletesIntoEvents) {
+    prepare(true, true, false);
+    // Spark's second frame already excludes 0 and 7. Only position 18 is new.
+    auto dv = old(true);
+    dv.__set_cardinality(2);
+    dv.__set_size_in_bytes(36);
+    dv.__set_inline_data(read(second).substr(5, 36));
+    target("old").__set_existing_deletion_vector(dv);
+    auto batch = changes({{kDeleteOperation, 18, 18, "old"}});
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    ASSERT_TRUE(writer.write_prepared_block(batch).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto entries = reports();
+    ASSERT_EQ(2, entries.size());
+    for (const auto& entry : entries) {
+        if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
+            std::vector<int64_t> deleted;
+            check_ids(entry, &deleted);
+            EXPECT_EQ((std::vector<int64_t> {18}), deleted);
+        } else {
+            verify(entry, {0, 7, 18});
+            EXPECT_EQ(1, entry.affected_rows);
+        }
+    }
 }
 
 TEST_F(VDeltaLakeMergeWriterTest, SplitUpdateHalvesCanBeOwnedByDifferentWorkers) {
