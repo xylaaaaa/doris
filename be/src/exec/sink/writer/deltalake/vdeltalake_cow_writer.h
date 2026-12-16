@@ -37,7 +37,6 @@ struct IOContext;
 }
 
 struct VDeltaLakeCowWriter {
-    enum class Image { SURVIVOR, DELETE_ROW, UPDATE_PREIMAGE };
     const TDeltaLakeTableSink& sink;
     RuntimeState* state;
     RuntimeProfile* profile;
@@ -46,9 +45,11 @@ struct VDeltaLakeCowWriter {
     DorisVector<TDeltaLakeCommitData>& reports;
     DorisVector<std::function<void()>>& cleanups;
 
-    // Read an entire source with a private mask. CDC keeps only the positions of one kind.
+    // A survivor rewrite excludes positions. CDC keeps positions and labels each one using
+    // the update subset (empty for a pure delete). Both bitmaps live through this synchronous call.
     Status rewrite(const TDeltaLakeDeleteTargetFile& source,
-                   std::shared_ptr<DeletionVector> positions, int64_t expected_rows, Image image);
+                   std::shared_ptr<DeletionVector> positions, int64_t expected_rows,
+                   const DeletionVector* preimages);
 };
 
 } // namespace doris

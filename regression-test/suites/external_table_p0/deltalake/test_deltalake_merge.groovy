@@ -75,6 +75,13 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
             assertFalse(removals.isEmpty())
             assertEquals(removals.size(), removals.toSet().size())
             assertTrue(changes.any { it.add } && changes.any { it.cdc })
+            // Only the old images of 2 and 3 belong to partition a. The NULL partition
+            // also receives a postimage and cannot be used to count old-image files.
+            def oldEvents = changes.findAll { it.cdc?.partitionValues?.containsValue("a") }
+            assertEquals(1, oldEvents.size())
+            def kinds = reference("""select _change_type from parquet.`${path}/${oldEvents[0].cdc.path}`
+                    order by _change_type""")
+            assertEquals(["delete", "update_preimage"], kinds.collect { it[0] })
             assertEquals(mode == "dv", changes.any { it.add?.deletionVector })
             def after = identity()
             assertEquals(original.findAll { it[0] in [1,2,4] }.collect { it.take(2) },

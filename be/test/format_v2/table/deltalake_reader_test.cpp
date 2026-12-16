@@ -456,6 +456,30 @@ TEST_F(DeltaReaderTest, ReadsSparkDataWithPartitionAndNoDeletionVector) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(DeltaReaderTest, MixedRewritePositionsFollowFilteredRowsAndResetOnOrdinaryReads) {
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(2);
+    auto hits = std::make_shared<DeletionVector>();
+    for (uint64_t row : {1, 7, 13, 38, 49}) {
+        hits->add(row);
+    }
+    auto options = split(table_params());
+    ASSERT_TRUE(reader.prepare_rewrite(options, hits, true, std::nullopt, true).ok());
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&reader, &rows);
+    EXPECT_EQ((std::vector<std::vector<std::string>> {
+                      {"1", "1"}, {"7", "7"}, {"13", "13"}, {"38", "38"}, {"49", "49"}}),
+              rows);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    rows.clear();
+    read_strings(&reader, &rows);
+    ASSERT_EQ(50, rows.size());
+    EXPECT_EQ((std::vector<std::string> {"0"}), rows.front());
+    EXPECT_EQ((std::vector<std::string> {"49"}), rows.back());
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(DeltaReaderTest, DiskAndInlineVectorsFilterIdenticallyAndResetBetweenSplits) {
     for (bool inlined : {false, true}) {
         deltalake::DeltaReader reader;

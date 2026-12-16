@@ -25,6 +25,7 @@
 #include "core/block/materialize_block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
@@ -111,11 +112,9 @@ Status delta_rewrite_column(const TFieldPtr& ref, ColumnDefinition* column) {
 // Closed files remain owned by the local DELETE writer until the final report.
 class DeltaRewriteFile {
 public:
-    using Image = VDeltaLakeCowWriter::Image;
-
     DeltaRewriteFile(VDeltaLakeCowWriter& owner, const TDeltaLakeDeleteTargetFile& source,
-                     Image image)
-            : _owner(owner), _source(source), _image(image), _cdc(image != Image::SURVIVOR) {}
+                     const DeletionVector* preimages)
+            : _owner(owner), _source(source), _preimages(preimages), _cdc(preimages != nullptr) {}
 
     Status run(std::shared_ptr<DeletionVector> positions, int64_t expected_rows) {
         format::SplitReadOptions options;
@@ -147,10 +146,12 @@ public:
                                      .runtime_state = _owner.state,
                                      .scanner_profile = _owner.profile}));
         reader.set_batch_size(_owner.state->batch_size());
-        auto status =
-                reader.prepare_rewrite(options, std::move(positions), _cdc, std::move(_tracking));
+        const bool mixed = _cdc && !_preimages->isEmpty() &&
+                           _preimages->cardinality() != static_cast<uint64_t>(expected_rows);
+        auto status = reader.prepare_rewrite(options, std::move(positions), _cdc,
+                                             std::move(_tracking), mixed);
         if (status.ok()) {
-            status = _copy(reader);
+            status = _copy(reader, mixed);
         }
         auto closed = reader.close();
         RETURN_IF_ERROR(status);
@@ -226,7 +227,35 @@ private:
         return Status::OK();
     }
 
-    Status _copy(format::deltalake::DeltaReader& reader) {
+    void _append_change_type(Block& block, bool mixed) {
+        auto changes = ColumnString::create();
+        ColumnPtr column;
+        if (mixed) {
+            const auto offset = block.columns() - 1;
+            const auto& positions =
+                    assert_cast<const ColumnInt64&>(*block.get_by_position(offset).column);
+            DORIS_CHECK(positions.size() == block.rows());
+            changes->reserve(block.rows());
+            for (auto pos : positions.get_data()) {
+                const bool update = _preimages->contains(static_cast<uint64_t>(pos));
+                _file_updates += update;
+                std::string_view type = update ? "update_preimage" : "delete";
+                changes->insert_data(type.data(), type.size());
+            }
+            block.erase_tail(offset);
+            column = std::move(changes);
+        } else {
+            // Pure updates and deletes need neither a position column nor per-row lookups.
+            const bool update = !_preimages->isEmpty();
+            _file_updates += update ? block.rows() : 0;
+            std::string_view type = update ? "update_preimage" : "delete";
+            changes->insert_data(type.data(), type.size());
+            column = ColumnConst::create(std::move(changes), block.rows());
+        }
+        block.insert({std::move(column), std::make_shared<DataTypeString>(), "_change_type"});
+    }
+
+    Status _copy(format::deltalake::DeltaReader& reader, bool mixed) {
         bool eof = false;
         while (!eof) {
             RETURN_IF_CANCELLED(_owner.state);
@@ -238,19 +267,14 @@ private:
             if (block.rows() == 0) {
                 continue;
             }
-            if (_cdc) {
-                auto change = ColumnString::create();
-                std::string_view type =
-                        _image == Image::UPDATE_PREIMAGE ? "update_preimage" : "delete";
-                change->insert_data(type.data(), type.size());
-                block.insert({ColumnConst::create(std::move(change), block.rows()),
-                              std::make_shared<DataTypeString>(), "_change_type"});
-            }
-            materialize_block_inplace(block);
-            RETURN_IF_ERROR(deltalake::validate_write_block(_schema, block));
             if (_writer && _writer->should_roll(_owner.sink.target_file_size_bytes)) {
                 RETURN_IF_ERROR(_finish());
             }
+            if (_cdc) {
+                _append_change_type(block, mixed);
+            }
+            materialize_block_inplace(block);
+            RETURN_IF_ERROR(deltalake::validate_write_block(_schema, block));
             if (!_writer) {
                 _writer = std::make_unique<VDeltaLakePartitionWriter>();
                 // These blocks are already projected. DeltaArrowBlockConvertor binds the
@@ -278,7 +302,8 @@ private:
         RETURN_IF_ERROR(
                 _writer->finish(&report, !_cdc && _owner.sink.collect_column_stats, &stats_ns));
         if (_cdc && _owner.sink.write_mode != TDeltaLakeWriteMode::DELETE_COW) {
-            report.__set_updated_rows(_image == Image::UPDATE_PREIMAGE ? report.row_count : 0);
+            report.__set_updated_rows(_file_updates);
+            _file_updates = 0;
         }
         _rows += report.row_count;
         _owner.reports.emplace_back(std::move(report));
@@ -289,7 +314,7 @@ private:
 
     VDeltaLakeCowWriter& _owner;
     const TDeltaLakeDeleteTargetFile& _source;
-    const Image _image;
+    const DeletionVector* const _preimages;
     const bool _cdc;
     std::optional<format::deltalake::DeltaReader::RowTracking> _tracking;
     VDeltaLakeTableWriter::Key _key;
@@ -298,14 +323,15 @@ private:
     const VExprContextSPtrs _no_exprs;
     std::unique_ptr<VDeltaLakePartitionWriter> _writer;
     int64_t _rows = 0;
+    int64_t _file_updates = 0;
 };
 
 } // namespace
 
 Status VDeltaLakeCowWriter::rewrite(const TDeltaLakeDeleteTargetFile& source,
                                     std::shared_ptr<DeletionVector> positions,
-                                    int64_t expected_rows, Image image) {
-    return DeltaRewriteFile(*this, source, image).run(std::move(positions), expected_rows);
+                                    int64_t expected_rows, const DeletionVector* preimages) {
+    return DeltaRewriteFile(*this, source, preimages).run(std::move(positions), expected_rows);
 }
 
 } // namespace doris

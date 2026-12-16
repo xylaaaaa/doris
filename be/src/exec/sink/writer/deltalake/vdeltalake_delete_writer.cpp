@@ -498,12 +498,8 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         auto affected = static_cast<int64_t>(hits.cardinality());
         const auto updates = positions.updates;
         const auto deletes = affected - updates;
-        const bool read_deletes = _sink->change_data_feed_enabled && deletes > 0;
-        std::shared_ptr<DeletionVector> new_deletes;
-        if (read_deletes && (updates > 0 || source.__isset.existing_deletion_vector)) {
-            // Save exactly the new deletes before unioning the previous DV.
-            new_deletes = std::make_shared<DeletionVector>(hits - positions.preimages);
-        }
+        const bool cdf = _sink->change_data_feed_enabled;
+        std::shared_ptr<DeletionVector> changed;
         if (source.__isset.existing_deletion_vector) {
             DeletionVector previous;
             RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
@@ -513,7 +509,15 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
                         "Delta DELETE existing vector outside {} rows in {}", count, path);
             }
             auto old_count = previous.cardinality();
-            hits |= previous;
+            if (cdf) {
+                // CDC must see only this statement's hits. Reuse the old bitmap for the union
+                // so an already deleted position never produces a second change event.
+                changed = std::make_shared<DeletionVector>(std::move(hits));
+                hits = std::move(previous);
+                hits |= *changed;
+            } else {
+                hits |= previous;
+            }
             if (hits.cardinality() != old_count + affected) {
                 return Status::DataQualityError("Delta DELETE overlaps the existing vector in {}",
                                                 path);
@@ -530,24 +534,17 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         const auto merged_count = static_cast<int64_t>(hits.cardinality());
         const int64_t survivors = count - merged_count;
         const bool read_survivors = rewrite && survivors > 0;
-        // A delete-only MERGE on a file without a prior DV uses the same bitmap for CDC and
-        // the new DV. Finish all synchronous reads before the encoder takes ownership.
+        // Without a prior DV, CDC can borrow the merged bitmap until the encoder takes ownership.
         std::shared_ptr<DeletionVector> merged;
-        if (read_survivors || (read_deletes && !new_deletes)) {
+        if (read_survivors || (cdf && !changed)) {
             merged = std::make_shared<DeletionVector>(std::move(hits));
         }
-        using Image = VDeltaLakeCowWriter::Image;
         if (read_survivors) {
-            RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, Image::SURVIVOR));
+            RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, nullptr));
         }
-        if (_sink->change_data_feed_enabled && updates > 0) {
-            auto before = std::make_shared<DeletionVector>(std::move(positions.preimages));
-            RETURN_IF_ERROR(
-                    cow->rewrite(source, std::move(before), updates, Image::UPDATE_PREIMAGE));
-        }
-        if (read_deletes) {
-            RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged, deletes,
-                                         Image::DELETE_ROW));
+        if (cdf) {
+            RETURN_IF_ERROR(cow->rewrite(source, changed ? changed : merged, affected,
+                                         &positions.preimages));
         }
         if (rewrite || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);

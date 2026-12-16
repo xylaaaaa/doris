@@ -89,6 +89,7 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
         _rewrite_tracking.reset();
+        _append_rewrite_positions = false;
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
@@ -156,13 +157,14 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
 
 Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
                                     std::shared_ptr<DeletionVector> positions, bool keep_only,
-                                    std::optional<RowTracking> tracking) {
+                                    std::optional<RowTracking> tracking, bool append_positions) {
     // The new split resets the previous predicate. get_block() opens the Parquet reader
     // lazily, so install this private union before it builds the position predicate.
     RETURN_IF_ERROR(prepare_split(options));
     _deletion_vector = std::move(positions);
     _deletion_vector_keep_only = keep_only;
     _rewrite_tracking = std::move(tracking);
+    _append_rewrite_positions = append_positions;
     return Status::OK();
 }
 
@@ -308,14 +310,14 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
             RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
         }
     }
-    if (!_rewrite_tracking && !delta.__isset.original_file_path) {
+    if (!_rewrite_tracking && !_append_rewrite_positions && !delta.__isset.original_file_path) {
         if (format.table_format_type == "deltalake_delete") {
             return Status::InvalidArgument("Missing Delta DELETE log path for {}",
                                            _current_file_range_desc.path);
         }
         return Status::OK();
     }
-    if (!_rewrite_tracking) {
+    if (!_rewrite_tracking && !_append_rewrite_positions) {
         const auto& mappings = _data_reader.column_mapper->mappings();
         for (size_t i = 0; i < mappings.size(); ++i) {
             if (mappings[i].virtual_column_type == TableVirtualColumnType::ICEBERG_ROWID) {
@@ -338,6 +340,11 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
 
 Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
     RETURN_IF_ERROR(TableReader::finalize_chunk(block, rows));
+    if (_append_rewrite_positions) {
+        // A mixed CDC batch needs the selected physical offsets, not dense batch indices.
+        // Retain the column here: get_block may close the file before returning its last batch.
+        block->insert(_data_reader.block_template.get_by_position(_position_in_file_block));
+    }
     if (!_rewrite_tracking) {
         return Status::OK();
     }

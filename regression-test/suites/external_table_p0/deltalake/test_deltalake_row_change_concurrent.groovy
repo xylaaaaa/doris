@@ -94,9 +94,8 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                     def closed = new CountDownLatch(1)
                     def release = new CountDownLatch(1)
                     def connection = new AtomicLong()
-                    // Each changed source has a DV or survivor file and each updated partition
-                    // has data plus postimage. Count the preimage, delete and insert streams too.
-                    int minimum = [mr_absent:2, mr_sync:5, mr_mixed:6, mr_cancel:6].get(name, 4)
+                    // mr_sync has one DV, a data file, a postimage and one combined old-image file.
+                    int minimum = [mr_absent:2, mr_mixed:6, mr_cancel:6].get(name, 4)
                     callback.set({ entry ->
                         if (entry.Name == name && closed.count
                                 && (inventory(location, true) - original).size() >= minimum) {
@@ -128,6 +127,16 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                         assertEquals(pending, inventory(location, true) - original)
                         assertTrue(pending.any { it.endsWith(".parquet") })
                         assertTrue(pending.any { it.startsWith("_change_data/") })
+                        if (name == "mr_sync") {
+                            def events = pending.findAll { it.startsWith("_change_data/") }.collect { file ->
+                                reference("""select _change_type from parquet.`${location}/${file}`
+                                        order by _change_type""").collect { it[0] }
+                            }
+                            assertEquals(2, events.size())
+                            assertTrue(events.contains(["delete", "update_preimage"]))
+                            assertTrue(events.contains(["update_postimage"]))
+                            assertEquals(1, pending.count { it.endsWith(".bin") })
+                        }
                         assertEquals(base, sparkVersion())
                         if (cancel) {
                             sql "kill query ${connection.get()}"

@@ -787,6 +787,10 @@ protected:
         EXPECT_EQ(2, profile.get_counter("UpdatedRows")->value());
         EXPECT_EQ(1, profile.get_counter("DeletedRows")->value());
         EXPECT_EQ(1, profile.get_counter("InsertedRows")->value());
+        auto* scan = profile.get_child("DeltaRewriteScan");
+        ASSERT_NE(nullptr, scan);
+        ASSERT_NE(nullptr, scan->get_counter("FileNum"));
+        EXPECT_EQ(vectors ? 1 : 2, scan->get_counter("FileNum")->value());
         auto* images = profile.get_child("DeltaNewRows");
         ASSERT_NE(nullptr, images);
         EXPECT_EQ(4, images->get_counter("WriteFileCount")->value());
@@ -795,6 +799,7 @@ protected:
         std::set<int64_t> data;
         std::set<int64_t> survivors;
         int sources = 0;
+        int before_files = 0;
         int64_t event_rows = 0;
         for (const auto& entry : reports()) {
             if (entry.entry_type == TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE ||
@@ -820,6 +825,7 @@ protected:
             ASSERT_EQ(1, entry.partition_null_mask.size());
             const bool old_file = entry.__isset.referenced_data_file_path;
             const bool event = entry.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE;
+            before_files += old_file && event;
             ASSERT_EQ(!event, entry.__isset.column_stats);
             EXPECT_EQ(!old_file || event, entry.__isset.updated_rows);
             int64_t updates = 0;
@@ -864,6 +870,7 @@ protected:
             }
         }
         EXPECT_EQ(1, sources);
+        EXPECT_EQ(1, before_files);
         EXPECT_EQ(6, event_rows);
         EXPECT_EQ((std::set<int64_t> {107, 114, 1000}), data);
         EXPECT_EQ((std::set<int64_t> {7, 14}), events["update_preimage"]);
@@ -891,6 +898,54 @@ TEST_F(VDeltaLakeMergeWriterTest, MoveInsertAndDeleteOverAnExistingVector) {
 
 TEST_F(VDeltaLakeMergeWriterTest, MoveInsertAndDeleteWithTrackedSurvivors) {
     check_mixed(false);
+}
+
+TEST_F(VDeltaLakeMergeWriterTest, MixedBeforeImagesRollWithPerFileUpdateCounts) {
+    prepare(true, true, false);
+    sink->__set_target_file_size_bytes(1);
+    // File position zero is already deleted. Visit the other positions in reverse order
+    // and leave holes so a batch index cannot stand in for the physical position.
+    std::vector<Action> actions;
+    std::set<int64_t> expected;
+    for (int64_t pos = 49; pos > 0; pos -= 2) {
+        actions.push_back(
+                {pos % 3 == 0 ? kDeleteOperation : kUpdateDeleteOperation, pos, pos, "old"});
+        expected.insert(pos);
+    }
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto batch = changes(actions);
+    ASSERT_TRUE(writer.write_prepared_block(batch).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    int files = 0;
+    for (const auto& entry : reports()) {
+        if (entry.entry_type != TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
+            continue;
+        }
+        ++files;
+        ASSERT_EQ("old", entry.referenced_data_file_path);
+        auto source = arrow::io::ReadableFile::Open(output(entry).string());
+        ASSERT_TRUE(source.ok());
+        auto reader = ::parquet::arrow::OpenFile(*source, arrow::default_memory_pool());
+        ASSERT_TRUE(reader.ok());
+        auto rows = (*reader)->ReadTable();
+        ASSERT_TRUE(rows.ok());
+        ASSERT_EQ(entry.row_count, (*rows)->num_rows());
+        int64_t updates = 0;
+        for (int64_t i = 0; i < entry.row_count; ++i) {
+            auto value = (*rows)->column(0)->GetScalar(i);
+            auto type = (*rows)->column(1)->GetScalar(i);
+            ASSERT_TRUE(value.ok() && type.ok());
+            const auto pos = static_cast<const arrow::Int64Scalar&>(**value).value;
+            ASSERT_EQ(1, expected.erase(pos));
+            EXPECT_EQ(pos % 3 == 0 ? "delete" : "update_preimage", (*type)->ToString());
+            updates += pos % 3 != 0;
+        }
+        EXPECT_EQ(updates, entry.updated_rows);
+    }
+    EXPECT_GT(files, 1);
+    EXPECT_TRUE(expected.empty());
 }
 
 TEST_F(VDeltaLakeMergeWriterTest, FirstVectorAndDeleteEventsUseTheSamePositions) {
