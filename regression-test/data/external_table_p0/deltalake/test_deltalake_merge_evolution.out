@@ -89,6 +89,30 @@
 2	20	old	k2	\N
 4	4	\N	\N	insert
 
+-- !none_date_rows --
+1	2024-03-01 12:34:56.123456
+2	2024-02-29 00:00:00.000000
+
+-- !none_date_events --
+1	2024-03-01 12:34:56.123456	update_postimage
+1	2024-02-29 00:00:00.000000	update_preimage
+
+-- !name_date_rows --
+1	2024-03-01 12:34:56.123456
+2	2024-02-29 00:00:00.000000
+
+-- !name_date_events --
+1	2024-03-01 12:34:56.123456	update_postimage
+1	2024-02-29 00:00:00.000000	update_preimage
+
+-- !id_date_rows --
+1	2024-03-01 12:34:56.123456
+2	2024-02-29 00:00:00.000000
+
+-- !id_date_events --
+1	2024-03-01 12:34:56.123456	update_postimage
+1	2024-02-29 00:00:00.000000	update_preimage
+
 -- !empty --
 0
 

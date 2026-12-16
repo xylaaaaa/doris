@@ -102,6 +102,46 @@ suite("test_deltalake_merge_evolution", "p0,external,deltalake,external_docker")
             "qt_${mode}_continued"(current)
             assertSparkDorisResultEquals(reference("select * from delta.`${path}` order by id"), sql(current))
         }
+
+        // The old DATE partition is still reported as a date by the survivor writer.
+        // Use one file so the MERGE has to preserve a row while widening the partition.
+        for (String mode in ["none", "name", "id"]) {
+            String table = "widen_date_${mode}"
+            String path = "${support.warehouse}/m5_evolve/${table}"
+            String target = "delta.`${path}`"
+            sql "drop table if exists ${table}"
+            reference("""create table ${target} (id int, ts timestamp_ntz, p date) using delta
+                    partitioned by (p) tblproperties ('delta.columnMapping.mode'='${mode}',
+                    'delta.enableTypeWidening'='true','delta.enableDeletionVectors'='false',
+                    'delta.enableRowTracking'='true','delta.enableChangeDataFeed'='true')""")
+            reference("""insert into ${target} select /*+ coalesce(1) */ cast(id as int),
+                    cast(null as timestamp_ntz),date '2024-02-29' from range(1,3)""")
+            sql "refresh catalog delta_evolves"
+            def oldFile = actions(table, 1).find { it.add }.add
+            def lineage = {
+                reference("select id,_metadata.row_id,_metadata.row_commit_version from ${target} order by id")
+            }
+            def before = lineage()
+            sql """merge with schema evolution into ${table} t using
+                    (select 1 id,cast('2024-03-01 12:34:56.123456' as datetime(6)) p) s
+                    on t.id=s.id when matched then update set p=s.p"""
+            def after = lineage()
+            assertEquals(before[0].take(2), after[0].take(2))
+            assertEquals(2L, after[0][2])
+            assertEquals(before[1], after[1])
+            assertTrue(actions(table, 2).any { it.add?.partitionValues == oldFile.partitionValues })
+            String projection = "id,date_format(p,'%Y-%m-%d %H:%i:%s.%f')"
+            String sparkProjection = "id,date_format(p,'yyyy-MM-dd HH:mm:ss.SSSSSS')"
+            String current = "select ${projection} from ${table} order by id"
+            String events = """select ${projection},_change_type from
+                    table_changes('table'='delta_evolves.m5_evolve.${table}','start_version'='2','end_version'='2')
+                    order by id,_change_type"""
+            quickTest("${mode}_date_rows", current)
+            quickTest("${mode}_date_events", events)
+            assertSparkDorisResultEquals(reference("select ${sparkProjection} from ${target} order by id"), sql(current))
+            assertSparkDorisResultEquals(reference("""select ${sparkProjection},_change_type
+                    from table_changes_by_path('${path}',2,2) order by id,_change_type"""), sql(events))
+        }
     }
 
     sql "drop table if exists evolution"

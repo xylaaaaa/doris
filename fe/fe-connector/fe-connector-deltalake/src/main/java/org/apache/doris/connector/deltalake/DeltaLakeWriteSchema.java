@@ -297,6 +297,11 @@ final class DeltaLakeWriteSchema {
             if (isNull && !partition.isNullable()) {
                 throw new DorisConnectorException("NULL for NOT NULL Delta partition column " + partition.getName());
             }
+            if (rewrite && !isNull && type instanceof TimestampNTZType) {
+                // Only the Kernel write context needs the widened literal. The add action
+                // inherits the old physical partition map without changing the source report.
+                text = DeltaLakePartitionValues.widenDatePartition(partition, text);
+            }
             result.put(partition.getName(), isNull ? Literal.ofNull(type) : literal(type, text));
         }
         return result;
