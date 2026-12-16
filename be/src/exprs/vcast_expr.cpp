@@ -66,7 +66,8 @@ doris::Status VCastExpr::prepare(doris::RuntimeState* state, const doris::RowDes
             .strict_mode = function_context->enable_strict_mode(),
             .check_overflow_for_decimal = function_context->check_overflow_for_decimal(),
             .string_as_jsonb_string = function_context->string_as_jsonb_string(),
-            .jsonb_string_as_string = function_context->jsonb_string_as_string()};
+            .jsonb_string_as_string = function_context->jsonb_string_as_string(),
+            .reject_duplicate_map_keys = _is_strict_cast};
     _cast_executor =
             CastWrapper::bind_cast_executor(options, child->data_type(), _target_data_type);
     _expr_name = fmt::format("({} {}({}) TO {})", cast_name(), child_name,

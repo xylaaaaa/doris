@@ -26,26 +26,21 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
-import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntries;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.MapType;
@@ -62,7 +57,6 @@ import java.util.function.Function;
 /** Connector policies for converting one selected action to its pinned write schema. */
 record RowLevelAssignments(boolean strict, boolean byName) {
     static final RowLevelAssignments DEFAULT = new RowLevelAssignments(false, false);
-    private static final RowLevelAssignments NAMES_ONLY = new RowLevelAssignments(false, true);
 
     static RowLevelAssignments forTable(PluginDrivenExternalTable table) {
         return new RowLevelAssignments(table.requiresStrictRowLevelAssignments(),
@@ -76,40 +70,35 @@ record RowLevelAssignments(boolean strict, boolean byName) {
     }
 
     Expression cast(Expression value, DataType type) {
-        if ((byName || strict) && type.isComplexType() && !value.isNullLiteral()) {
-            return new AssignmentCast(value, type, this);
+        if (byName && type.isComplexType() && !value.isNullLiteral()) {
+            return new ByNameCast(value, type, strict);
         }
         return strict && !value.isNullLiteral() ? new Cast(value, type, false, true)
                 : TypeCoercionUtils.castUnbound(value, type);
     }
 
     // The input can still be an unbound source slot when the action is built. Resolve its
-    // field order and map key types after binding, before casts can discard names or entries.
+    // field order after slot binding, before a positional cast can discard the original names.
     // Only ordinary expressions survive analysis, including for nested arrays and maps.
-    private static final class AssignmentCast extends Cast {
-        private final RowLevelAssignments policy;
-
-        AssignmentCast(Expression value, DataType type, RowLevelAssignments policy) {
-            super(value, type, false, policy.strict);
-            this.policy = policy;
+    private static final class ByNameCast extends Cast {
+        ByNameCast(Expression value, DataType type, boolean strict) {
+            super(value, type, false, strict);
         }
 
         @Override
         public Cast withChildren(List<Expression> children) {
             Preconditions.checkArgument(children.size() == 1);
-            return new AssignmentCast(children.get(0), targetType, policy);
+            return new ByNameCast(children.get(0), targetType, isStrict());
         }
 
         @Override
         public Expression prepareBeforeTypeCoercion() {
-            if (policy.byName) {
-                validateInputOrder(child());
-            }
-            return new Cast(policy.align(child(), targetType), targetType, false, isStrict());
+            validateInputOrder(child());
+            return new Cast(align(child(), targetType), targetType, false, isStrict());
         }
     }
 
-    private boolean needsAlignment(DataType source, DataType target) {
+    private static boolean needsReorder(DataType source, DataType target) {
         if (source instanceof StructType input && target instanceof StructType output) {
             if (input.getFields().size() != output.getFields().size()) {
                 throw new AnalysisException("Struct assignment requires the same fields: " + input + " and " + output);
@@ -117,29 +106,24 @@ record RowLevelAssignments(boolean strict, boolean byName) {
             boolean reorder = false;
             for (int i = 0; i < output.getFields().size(); i++) {
                 StructField field = output.getFields().get(i);
-                StructField found = byName ? input.getField(field.getName()) : input.getFields().get(i);
+                StructField found = input.getField(field.getName());
                 if (found == null) {
                     throw new AnalysisException("Missing struct assignment field: " + field.getName());
                 }
                 reorder |= input.getFields().get(i) != found;
-                reorder |= needsAlignment(found.getDataType(), field.getDataType());
+                reorder |= needsReorder(found.getDataType(), field.getDataType());
             }
             return reorder;
         }
         if (source instanceof ArrayType input && target instanceof ArrayType output) {
-            return needsAlignment(input.getItemType(), output.getItemType());
+            return needsReorder(input.getItemType(), output.getItemType());
         }
         if (source instanceof MapType input && target instanceof MapType output) {
-            return needsEntryAlignment(input, output)
-                    || (strict && !input.getKeyType().equals(output.getKeyType()));
+            boolean keys = needsReorder(input.getKeyType(), output.getKeyType());
+            boolean values = needsReorder(input.getValueType(), output.getValueType());
+            return keys || values;
         }
         return false;
-    }
-
-    private boolean needsEntryAlignment(MapType input, MapType output) {
-        boolean keys = needsAlignment(input.getKeyType(), output.getKeyType());
-        boolean values = needsAlignment(input.getValueType(), output.getValueType());
-        return keys || values;
     }
 
     private static void validateInputOrder(Expression value) {
@@ -167,62 +151,38 @@ record RowLevelAssignments(boolean strict, boolean byName) {
     }
 
     private static void requireSameOrder(Expression value, DataType expected) {
-        if (NAMES_ONLY.needsAlignment(value.getDataType(), expected)) {
+        if (needsReorder(value.getDataType(), expected)) {
             throw new AnalysisException("Inconsistent struct field order in assignment expression");
         }
     }
 
-    private Expression align(Expression value, DataType target) {
+    private static Expression align(Expression value, DataType target) {
         DataType source = value.getDataType();
-        if (!needsAlignment(source, target)) {
+        if (!needsReorder(source, target)) {
             return value;
         }
         if (target instanceof ArrayType array) {
             return mapItems(value, item -> align(item, array.getItemType()));
         }
         if (target instanceof MapType map) {
-            MapType input = (MapType) source;
-            Expression ordered = value;
-            if (needsEntryAlignment(input, map)) {
-                ordered = new MapFromEntries(mapItems(new MapEntries(value), entry -> new CreateStruct(
-                        align(new ElementAt(entry, new IntegerLiteral(1)), map.getKeyType()),
-                        align(new ElementAt(entry, new IntegerLiteral(2)), map.getValueType()))));
-            }
-            return strict && !input.getKeyType().equals(map.getKeyType()) ? checkedMapCast(ordered, map) : ordered;
+            return new MapFromEntries(mapItems(new MapEntries(value), entry -> new CreateStruct(
+                    align(new ElementAt(entry, new IntegerLiteral(1)), map.getKeyType()),
+                    align(new ElementAt(entry, new IntegerLiteral(2)), map.getValueType()))));
         }
         // Extracting several fields from a volatile expression must observe the same row value.
         if (value.containsNondeterministic()) {
             return new ElementAt(mapItems(new Array(value), item -> align(item, target)), new BigIntLiteral(1));
         }
         List<Expression> fields = new ArrayList<>();
-        List<StructField> output = ((StructType) target).getFields();
-        for (int i = 0; i < output.size(); i++) {
-            StructField field = output.get(i);
+        for (StructField field : ((StructType) target).getFields()) {
             StringLiteral name = new StringLiteral(field.getName());
             fields.add(name);
-            Expression key = byName ? name : new IntegerLiteral(i + 1);
-            fields.add(align(new ElementAt(value, key), field.getDataType()));
+            fields.add(align(new ElementAt(value, name), field.getDataType()));
         }
         Expression result = new CreateNamedStruct(fields.toArray(new Expression[0]));
         // A null struct and a present struct containing only null fields are distinct.
         return value.nullable() ? new ShortCircuitIf(new IsNull(value), new NullLiteral(result.getDataType()), result)
                 : result;
-    }
-
-    private static Expression checkedMapCast(Expression value, MapType target) {
-        // Bind a computed map once. The size check and the converted result must see
-        // the same value even if a key or value is non-deterministic.
-        if (!(value instanceof Slot)) {
-            return new ElementAt(mapItems(new Array(value), item -> checkedMapCast(item, target)),
-                    new BigIntLiteral(1));
-        }
-        // Ordinary MAP casts keep the last value on a key collision. A strict assignment
-        // must retain every entry. A NULL map on both sides also satisfies this check.
-        Expression converted = new Cast(value, target, false, true);
-        Expression sameSize = new NullSafeEqual(new MapSize(value), new MapSize(converted));
-        Expression check = new AssertTrue(sameSize,
-                new VarcharLiteral("Duplicate MAP key after assignment conversion"));
-        return new ShortCircuitIf(check, converted, new NullLiteral(target));
     }
 
     private static ArrayMap mapItems(Expression array, Function<Expression, Expression> transform) {

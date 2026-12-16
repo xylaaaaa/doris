@@ -29,7 +29,6 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
@@ -123,34 +122,35 @@ class RowLevelAssignmentsTest {
     }
 
     @Test
-    void checkCardinalityOnlyForCheckedMapKeyConversions() {
+    void bindOneCheckedCastForMapKeysAndText() {
         DataType input = MapType.of(StringType.INSTANCE, StringType.INSTANCE);
         DataType output = MapType.of(IntegerType.INSTANCE, StringType.INSTANCE);
         for (boolean byName : List.of(false, true)) {
             RowLevelAssignments strict = new RowLevelAssignments(true, byName);
-            Expression converted = bind(strict, input, output);
-            Assertions.assertTrue(converted.anyMatch(AssertTrue.class::isInstance));
-            Assertions.assertEquals(output, converted.getDataType());
-            Assertions.assertTrue(bind(strict, ArrayType.of(input), ArrayType.of(output))
-                    .anyMatch(AssertTrue.class::isInstance));
-            Assertions.assertFalse(bind(strict, input, input).anyMatch(AssertTrue.class::isInstance));
-            Assertions.assertFalse(bind(strict, input, MapType.of(StringType.INSTANCE, IntegerType.INSTANCE))
-                    .anyMatch(AssertTrue.class::isInstance));
-            Assertions.assertFalse(bind(new RowLevelAssignments(false, byName), input, output)
-                    .anyMatch(AssertTrue.class::isInstance));
+            for (DataType source : List.of(input, StringType.INSTANCE)) {
+                Cast cast = Assertions.assertInstanceOf(Cast.class, bind(strict, source, output));
+                Assertions.assertTrue(cast.isStrict());
+                Assertions.assertEquals(output, cast.getDataType());
+                Assertions.assertInstanceOf(SlotReference.class, cast.child(0));
+            }
+            Cast array = Assertions.assertInstanceOf(Cast.class,
+                    bind(strict, ArrayType.of(input), ArrayType.of(output)));
+            Assertions.assertTrue(array.isStrict());
+            Assertions.assertInstanceOf(SlotReference.class, array.child(0));
+            Cast ordinary = Assertions.assertInstanceOf(Cast.class,
+                    bind(new RowLevelAssignments(false, byName), input, output));
+            Assertions.assertFalse(ordinary.isStrict());
         }
     }
 
     @Test
-    void captureVolatileMapBeforeCheckingItsKeys() {
+    void evaluateVolatileMapOnce() {
         Expression input = new CreateMap(new StringLiteral("1"), new Random());
         DataType output = MapType.of(IntegerType.INSTANCE, DoubleType.INSTANCE);
         Expression expression = checked.cast(input, output).prepareBeforeTypeCoercion();
-        ElementAt single = Assertions.assertInstanceOf(ElementAt.class, expression.child(0));
-        ArrayMap mapped = Assertions.assertInstanceOf(ArrayMap.class, single.child(0));
-        Assertions.assertSame(input, mapped.child(0).child(1).child(0).child(0));
-        Assertions.assertTrue(mapped.child(0).child(0).anyMatch(AssertTrue.class::isInstance));
-        Assertions.assertFalse(mapped.child(0).child(0).containsNondeterministic());
+        Cast cast = Assertions.assertInstanceOf(Cast.class, expression);
+        Assertions.assertTrue(cast.isStrict());
+        Assertions.assertSame(input, cast.child(0));
     }
 
     @Test

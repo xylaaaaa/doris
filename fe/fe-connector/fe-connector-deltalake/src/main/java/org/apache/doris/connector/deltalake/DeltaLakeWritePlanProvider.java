@@ -359,7 +359,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             boolean cdf = DeltaKernelCompat.changeDataFeedEnabled(base);
             boolean tracking = DeltaKernelCompat.rowTrackingEnabled(base);
             if (images) {
-                capability = operation == WriteOperation.MERGE ? "deltalake-merge-v2" : "deltalake-merge";
+                // Both UPDATE and MERGE require workers that reject colliding MAP keys
+                // during checked casts, including casts evaluated on scan workers.
+                capability = "deltalake-merge-v3";
             } else {
                 capability = cdf || tracking ? "deltalake-delete-cow-v2" : "deltalake-delete-cow";
             }

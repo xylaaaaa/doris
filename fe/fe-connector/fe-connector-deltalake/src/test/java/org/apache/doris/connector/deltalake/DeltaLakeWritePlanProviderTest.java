@@ -182,8 +182,7 @@ class DeltaLakeWritePlanProviderTest {
                 WriteOperation.DELETE, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
         var plan = writes.planWrite(session, update).getDataSink();
-        Assertions.assertEquals(operation == WriteOperation.MERGE ? "deltalake-merge-v2" : "deltalake-merge",
-                plan.getRequiredWorkerCapability());
+        Assertions.assertEquals("deltalake-merge-v3", plan.getRequiredWorkerCapability());
         var sink = plan.getDeltalakeTableSink();
         Assertions.assertEquals(TDeltaLakeWriteMode.MERGE_COW, sink.getWriteMode());
         Assertions.assertTrue(sink.isSetCowScanParams() && sink.isSetCowWriteSchema());

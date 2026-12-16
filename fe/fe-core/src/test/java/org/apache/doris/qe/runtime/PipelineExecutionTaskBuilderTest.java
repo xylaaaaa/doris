@@ -65,7 +65,7 @@ import java.util.Set;
 
 class PipelineExecutionTaskBuilderTest {
     @ParameterizedTest
-    @ValueSource(strings = {"deltalake-delete-cow-v2", "deltalake-merge"})
+    @ValueSource(strings = {"deltalake-delete-cow-v2", "deltalake-merge", "deltalake-merge-v3"})
     void sinkCapabilityMustCoverIndependentScanWorkers(String capability) {
         Backend scan = Mockito.mock(Backend.class);
         Backend sink = Mockito.mock(Backend.class);
@@ -82,7 +82,7 @@ class PipelineExecutionTaskBuilderTest {
         Mockito.when(sink.getConnectorCapabilities()).thenReturn(Set.of(capability));
         Assertions.assertThrows(IllegalStateException.class,
                 () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
-        Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of("deltalake-delete-dv"));
+        Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of("deltalake-delete-dv", "deltalake-merge-v2"));
         Assertions.assertThrows(IllegalStateException.class,
                 () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
         Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of(capability));

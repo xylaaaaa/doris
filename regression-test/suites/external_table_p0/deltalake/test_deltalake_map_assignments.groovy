@@ -40,7 +40,8 @@ suite("test_deltalake_map_assignments", "p0,external,deltalake,external_docker")
             for (String assignment in [
                     "codes=raw_keys", "codes=map('01','x','1','y')", "codes=map(1.23,'x',1.79,'y')",
                     "items=array(raw_keys,null)", "payload=named_struct('labels',raw_keys,'flag',1)",
-                    "lookup=map('outer',raw_keys)"]) {
+                    "lookup=map('outer',raw_keys)", "codes='{01:X,1:Y}'", "items='[{01:X,1:Y}]'",
+                    "payload='{1,{01:X,1:Y}}'", "lookup='{outer:{01:X,1:Y}}'"]) {
                 test {
                     sql "update ${table} set ${assignment} where id in (1,2)"
                     exception collision
@@ -49,6 +50,7 @@ suite("test_deltalake_map_assignments", "p0,external,deltalake,external_docker")
             String src = "(select 1 id,map('01','X','1','Y') codes)"
             for (String action in [
                     "on t.id=s.id when matched then update set codes=s.codes",
+                    "on t.id=s.id when matched then update set codes='{01:X,1:Y}'",
                     "on false when not matched then insert(id,codes) values(s.id,s.codes)",
                     "on false when not matched by source then update set codes=t.raw_keys"]) {
                 test {
