@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaHilbertKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaRangeBucket;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaZorderKey;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -169,6 +170,11 @@ final class ConnectorRewriteClusteringProjector {
         switch (spec.getAlgorithm()) {
             case ZORDER:
                 return new DeltaZorderKey(rankExprs);
+            case HILBERT:
+                List<Expression> hilbertArgs = new ArrayList<>(rankExprs.size() + 1);
+                hilbertArgs.add(new IntegerLiteral(spec.getHilbertBits()));
+                hilbertArgs.addAll(rankExprs);
+                return new DeltaHilbertKey(hilbertArgs);
             default:
                 throw new AnalysisException("Unsupported rewrite clustering algorithm: " + spec.getAlgorithm());
         }

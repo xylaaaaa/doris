@@ -411,11 +411,93 @@ public:
     }
 };
 
+class FunctionDeltaHilbertKey final : public IFunction {
+public:
+    static constexpr auto name = "delta_hilbert_key";
+    static FunctionPtr create() { return std::make_shared<FunctionDeltaHilbertKey>(); }
+
+    String get_name() const override { return name; }
+    bool is_variadic() const override { return true; }
+    size_t get_number_of_arguments() const override { return 0; }
+    bool use_default_implementation_for_nulls() const override { return false; }
+
+    DataTypePtr get_return_type_impl(const DataTypes& /*arguments*/) const override {
+        return std::make_shared<DataTypeVarbinary>();
+    }
+
+    Status execute_impl(FunctionContext* /*context*/, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t input_rows_count) const override {
+        if (arguments.size() < 2) {
+            return Status::InvalidArgument(
+                    "delta_hilbert_key requires (num_bits, r_1, ..., r_k) with k >= 1");
+        }
+        const auto& bits_arg = block.get_by_position(arguments[0]);
+        if (remove_nullable(bits_arg.type)->get_primitive_type() != PrimitiveType::TYPE_INT ||
+            !is_column_const(*bits_arg.column)) {
+            return Status::InvalidArgument(
+                    "delta_hilbert_key first argument num_bits must be a constant INT");
+        }
+        if (bits_arg.column->is_null_at(0)) {
+            return Status::InvalidArgument("delta_hilbert_key num_bits cannot be NULL");
+        }
+        const int num_bits = static_cast<int>(bits_arg.column->get_int(0));
+        if (num_bits < 1 || num_bits > 20) {
+            return Status::InvalidArgument(
+                    "delta_hilbert_key num_bits must be within [1, 20], got {}", num_bits);
+        }
+
+        const size_t dims = arguments.size() - 1;
+        struct IntInput {
+            ColumnPtr holder;
+            const Int32* data = nullptr;
+            const UInt8* nulls = nullptr;
+        };
+        std::vector<IntInput> inputs(dims);
+        for (size_t d = 0; d < dims; ++d) {
+            const auto& arg = block.get_by_position(arguments[d + 1]);
+            if (remove_nullable(arg.type)->get_primitive_type() != PrimitiveType::TYPE_INT) {
+                return Status::InvalidArgument(
+                        "delta_hilbert_key coordinate argument {} must be INT, got {}", d + 1,
+                        arg.type->get_name());
+            }
+            ColumnPtr full = arg.column->convert_to_full_column_if_const();
+            if (const auto* nullable = check_and_get_column<ColumnNullable>(full.get())) {
+                inputs[d].nulls = nullable->get_null_map_data().data();
+                inputs[d].data =
+                        assert_cast<const ColumnInt32&>(nullable->get_nested_column()).get_data().data();
+            } else {
+                inputs[d].data = assert_cast<const ColumnInt32&>(*full).get_data().data();
+            }
+            inputs[d].holder = std::move(full);
+        }
+
+        auto out_col = ColumnVarbinary::create();
+        out_col->get_data().reserve(input_rows_count);
+        const size_t key_bytes = delta_clustering::hilbert_byte_length(num_bits, dims);
+        std::vector<int32_t> coords(dims);
+        std::vector<uint8_t> buf(key_bytes);
+
+        for (size_t row = 0; row < input_rows_count; ++row) {
+            for (size_t d = 0; d < dims; ++d) {
+                coords[d] = (inputs[d].nulls != nullptr && inputs[d].nulls[row] != 0)
+                                    ? 0
+                                    : inputs[d].data[row];
+            }
+            delta_clustering::hilbert_encode(num_bits, coords.data(), dims, buf.data());
+            out_col->insert_data(reinterpret_cast<const char*>(buf.data()), key_bytes);
+        }
+
+        block.replace_by_position(result, std::move(out_col));
+        return Status::OK();
+    }
+};
+
 } // namespace
 
 void register_function_delta_clustering(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionDeltaRangeBucket>();
     factory.register_function<FunctionDeltaZorderKey>();
+    factory.register_function<FunctionDeltaHilbertKey>();
 }
 
 } // namespace doris

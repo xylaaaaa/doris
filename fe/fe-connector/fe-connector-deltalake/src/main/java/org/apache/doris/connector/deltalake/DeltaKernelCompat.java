@@ -1276,7 +1276,9 @@ final class DeltaKernelCompat {
         private final Set<URI> outputs = new HashSet<>();
         private final Set<String> newData = new HashSet<>();
         private final Map<String, Map<String, String>> groupSourcePartitions = new HashMap<>();
+        private final Map<String, String> groupZcubeIds = new HashMap<>();
         private final Map<String, String> encodedPathToGroupId = new HashMap<>();
+        private final String liquidZOrderByJson;
         private final long bytesAdded;
         private final long bytesRemoved;
         private final long partitionsOptimized;
@@ -1315,7 +1317,12 @@ final class DeltaKernelCompat {
 
             for (DeltaOptimizePlanner.PlannedGroup group : plan.groups()) {
                 groupSourcePartitions.put(group.groupId(), group.physicalPartitionValues());
+                if (group.zcubeId() != null) {
+                    groupZcubeIds.put(group.groupId(), group.zcubeId());
+                }
             }
+            this.liquidZOrderByJson = "LIQUID".equals(plan.strategy())
+                    ? formatStringListJson(plan.clusteringColumns()) : null;
 
             Set<String> pendingRaw = new HashSet<>(plan.sourceFilesByRawPath().keySet());
             long[] removedTotals = {0L, 0L, 0L};
@@ -1384,7 +1391,7 @@ final class DeltaKernelCompat {
             this.operationMetrics = Map.copyOf(metrics);
         }
 
-        private static String formatStringListJson(List<String> items) {
+        static String formatStringListJson(List<String> items) {
             try {
                 return WRITE_METADATA_JSON.writeValueAsString(items);
             } catch (JsonProcessingException e) {
@@ -1478,10 +1485,25 @@ final class DeltaKernelCompat {
             Map<Integer, Object> overrides = new HashMap<>();
             overrides.put(AddFile.FULL_SCHEMA.indexOf("dataChange"), false);
             String groupId = encodedPathToGroupId.get(appendPath(relativePath));
+            if (groupId == null && plan.groups().size() == 1) {
+                groupId = plan.groups().get(0).groupId();
+            }
             Map<String, String> sourcePartition = groupId == null ? null : groupSourcePartitions.get(groupId);
             if (sourcePartition != null) {
                 overrides.put(AddFile.FULL_SCHEMA.indexOf("partitionValues"),
                         VectorUtils.stringStringMapValue(sourcePartition));
+            }
+            if (liquidZOrderByJson != null) {
+                String zcubeId = groupId == null ? null : groupZcubeIds.get(groupId);
+                if (zcubeId == null || zcubeId.isBlank()) {
+                    throw new DorisConnectorException(
+                            "Missing Liquid Clustering ZCUBE_ID for OPTIMIZE output: " + relativePath);
+                }
+                Map<String, String> zcubeTags = new LinkedHashMap<>();
+                zcubeTags.put("ZCUBE_ID", zcubeId);
+                zcubeTags.put("ZCUBE_ZORDER_BY", liquidZOrderByJson);
+                overrides.put(AddFile.FULL_SCHEMA.indexOf("tags"),
+                        VectorUtils.stringStringMapValue(zcubeTags));
             }
             return SingleAction.createAddFileSingleAction(new DelegateRow(addStruct, overrides));
         }
@@ -1490,6 +1512,12 @@ final class DeltaKernelCompat {
             if (!action.isNullAt(SingleAction.ADD_FILE_ORDINAL)) {
                 Row add = action.getStruct(SingleAction.ADD_FILE_ORDINAL);
                 int dcIdx = AddFile.FULL_SCHEMA.indexOf("dataChange");
+                if (liquidZOrderByJson != null) {
+                    Map<Integer, Object> fields = copyFields(add);
+                    fields.put(dcIdx, false);
+                    fields.put(CLUSTERED_FILE.indexOf("clusteringProvider"), "liquid");
+                    return new GenericRow(CLUSTERED_ACTION, Map.of(0, new GenericRow(CLUSTERED_FILE, fields)));
+                }
                 if (add.isNullAt(dcIdx) || add.getBoolean(dcIdx)) {
                     return SingleAction.createAddFileSingleAction(
                             new DelegateRow(add, Map.of(dcIdx, false)));

@@ -393,4 +393,129 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals("[\"x\",\"y\",\"tag\",\"amount\"]",
                 commitInfo.path("operationParameters").path("zOrderBy").asText());
     }
+
+    @Test
+    void liquidClusteringIncrementalSkipsMatureAndSinglePartialZCubeAndFullReclustersWithLogicalZCubeTags()
+            throws Exception {
+        StructType lcSchema = new StructType()
+                .add("region", StringType.STRING)
+                .add("user_id", IntegerType.INTEGER)
+                .add("payload", StringType.STRING);
+
+        setupOptimizeTable(lcSchema,
+                DataLayoutSpec.clustered(List.of(new Column("region"), new Column("user_id"))),
+                Map.of("delta.columnMapping.mode", "name",
+                        "delta.enableDeletionVectors", "true",
+                        "delta.enableRowTracking", "true"));
+
+        // Verify Hilbert curve 2D step continuity on FE matches BE Skilling encoding:
+        // (0,0)->0, (1,0)->1, (1,1)->2, (0,1)->3, (0,2)->4.
+        byte[] h0 = DeltaClusteringSampler.hilbertEncode(2, new int[] {0, 0});
+        byte[] h1 = DeltaClusteringSampler.hilbertEncode(2, new int[] {1, 0});
+        byte[] h2 = DeltaClusteringSampler.hilbertEncode(2, new int[] {1, 1});
+        byte[] h3 = DeltaClusteringSampler.hilbertEncode(2, new int[] {0, 1});
+        byte[] h4 = DeltaClusteringSampler.hilbertEncode(2, new int[] {0, 2});
+        Assertions.assertTrue(Arrays.compareUnsigned(h0, h1) < 0);
+        Assertions.assertTrue(Arrays.compareUnsigned(h1, h2) < 0);
+        Assertions.assertTrue(Arrays.compareUnsigned(h2, h3) < 0);
+        Assertions.assertTrue(Arrays.compareUnsigned(h3, h4) < 0);
+
+        long minCube = 100L << 20;
+        String matureCubeId = UUID.randomUUID().toString();
+        String partialCubeId = UUID.randomUUID().toString();
+
+        // 1. Mature ZCube (120 MiB >= minCube 100 MiB) with logical ZCUBE_ZORDER_BY ["region","user_id"] -> skipped!
+        var matureFile = addFileEntry("aa/mature.parquet", 120L << 20, Map.of(), 500L, 0L, 1L);
+        matureFile.put("clusteringProvider", "liquid");
+        matureFile.put("tags", Map.of("ZCUBE_ID", matureCubeId,
+                "ZCUBE_ZORDER_BY", "[\"region\",\"user_id\"]"));
+
+        // 2. Partial ZCube (30 MiB < minCube 100 MiB) -> merged with new unclustered file!
+        var partialFile = addFileEntry("bb/partial.parquet", 30L << 20, Map.of(), 100L, 500L, 1L);
+        partialFile.put("clusteringProvider", "liquid");
+        partialFile.put("tags", Map.of("ZCUBE_ID", partialCubeId,
+                "ZCUBE_ZORDER_BY", "[\"region\",\"user_id\"]"));
+
+        // 3. Unclustered newly appended file (20 MiB).
+        var unclusteredFile = addFileEntry("cc/new.parquet", 20L << 20, Map.of(), 80L, 600L, 1L);
+
+        log(1, Map.of("add", matureFile), Map.of("add", partialFile), Map.of("add", unclusteredFile),
+                Map.of("domainMetadata", Map.of("domain", "delta.rowTracking",
+                        "configuration", "{\"rowIdHighWaterMark\":679}", "removed", false)));
+
+        var ops = newOps();
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+
+        // Reject WHERE and zorder_by on Liquid Clustering tables!
+        var badWhere = new ConnectorPredicate(new ConnectorComparison(Operator.EQ,
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                ConnectorLiteral.ofString("us")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.planRewrite(new TestingConnectorSession("lc-where"), handle,
+                        "optimize", Map.of(), badWhere, List.of()));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.planRewrite(new TestingConnectorSession("lc-zorder"), handle,
+                        "optimize", Map.of("zorder_by", "region"), null, List.of()));
+
+        // Incremental OPTIMIZE selects ONLY partialFile + unclusteredFile (skips matureFile!).
+        var sInc = newSession("51-52");
+        List<ConnectorRewriteGroup> incGroups = ops.planRewrite(
+                sInc, handle, "optimize",
+                Map.of("min_cube_size_bytes", Long.toString(minCube)),
+                null, List.of());
+        Assertions.assertEquals(1, incGroups.size());
+        Assertions.assertEquals(Set.of("bb/partial.parquet", "cc/new.parquet"),
+                incGroups.get(0).getDataFilePaths());
+        Assertions.assertEquals(ConnectorRewriteClusteringSpec.Algorithm.HILBERT,
+                incGroups.get(0).getClusteringSpec().orElseThrow().getAlgorithm());
+
+        var meta = new DeltaLakeConnectorMetadata(runtime,
+                DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString())),
+                null, null, null, CatalogMetaCache.managed(0L, "deltalake", Map.of()));
+        DeltaLakeConnectorTransaction txInc = (DeltaLakeConnectorTransaction) meta.beginTransaction(sInc);
+        txInc.registerOptimizeGroupExecution("group-0", "f1-f2",
+                DeltaLakeWriteSchema.from(txInc.pinnedSnapshot()), runtime.writeStorage(handle.reference()));
+        txInc.addCommitData(serialize(data("dd/" + name("f1-f2", 0), List.of())
+                .setFileSize(50L << 20).setRowCount(180)));
+        txInc.registerRewriteSourceFiles(incGroups.get(0).getDataFilePaths());
+        txInc.commit();
+
+        var incMetrics = ops.buildSessionRewriteResult(sInc, handle, "optimize", null, txInc).orElseThrow();
+        // z_cubes_optimized (col 6) == 1!
+        Assertions.assertEquals("1", incMetrics.getRows().get(0).get(6));
+
+        // Verify v2 AddFile carries top-level clusteringProvider="liquid", ZCUBE_ID, and logical ZCUBE_ZORDER_BY!
+        JsonNode v2Add = actions(2, "add").get(0);
+        Assertions.assertFalse(v2Add.path("dataChange").asBoolean());
+        Assertions.assertEquals("liquid", v2Add.path("clusteringProvider").asText());
+        String newZcubeId = v2Add.path("tags").path("ZCUBE_ID").asText();
+        Assertions.assertFalse(newZcubeId.isBlank());
+        Assertions.assertEquals("[\"region\",\"user_id\"]",
+                v2Add.path("tags").path("ZCUBE_ZORDER_BY").asText());
+        JsonNode v2Info = actions(2, "commitInfo").get(0);
+        Assertions.assertEquals("[\"region\",\"user_id\"]",
+                v2Info.path("operationParameters").path("clusterBy").asText());
+
+        // Immediate second incremental OPTIMIZE is IDEMPOTENT (mature ZCube >= 100 MiB skipped,
+        // and the single 50 MiB partial ZCube has 0 new unclustered files & 0 high-DV files -> 0 groups!).
+        var handleV2 = new DeltaLakeTableHandle("db", "t", latest());
+        var sIdem = newSession("61-62");
+        Assertions.assertTrue(ops.planRewrite(
+                sIdem, handleV2, "optimize",
+                Map.of("min_cube_size_bytes", Long.toString(minCube)),
+                null, List.of()).isEmpty());
+        var idemRes = ops.buildSessionRewriteResult(sIdem, handleV2, "optimize", null, null).orElseThrow();
+        Assertions.assertEquals("0", idemRes.getRows().get(0).get(1));
+        Assertions.assertEquals("0", idemRes.getRows().get(0).get(6));
+
+        // OPTIMIZE FULL ("full"="true") selects ALL active files (including mature.parquet + consolidated partial ZCube)!
+        var sFull = newSession("71-72");
+        List<ConnectorRewriteGroup> fullGroups = ops.planRewrite(
+                sFull, handleV2, "optimize",
+                Map.of("full", "true", "min_cube_size_bytes", Long.toString(minCube)),
+                null, List.of());
+        Assertions.assertEquals(1, fullGroups.size());
+        Assertions.assertEquals(2, fullGroups.get(0).getDataFileCount());
+        Assertions.assertTrue(fullGroups.get(0).getDataFilePaths().contains("aa/mature.parquet"));
+    }
 }

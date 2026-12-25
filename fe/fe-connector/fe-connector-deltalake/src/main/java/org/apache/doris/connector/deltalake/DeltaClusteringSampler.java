@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.clustering.ClusteringColumnInfo;
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.engine.Engine;
@@ -139,6 +140,41 @@ final class DeltaClusteringSampler {
         return List.copyOf(resolved);
     }
 
+    static List<ResolvedColumn> resolveLiquidColumns(
+            Snapshot snapshot,
+            List<ClusteringColumnInfo> liquidColumns,
+            boolean mapTimestampTz,
+            boolean mapVarbinary) {
+        DeltaLakeWriteSchema writeSchema = DeltaLakeWriteSchema.from(snapshot);
+        List<ResolvedColumn> resolved = new ArrayList<>(liquidColumns.size());
+        for (ClusteringColumnInfo info : liquidColumns) {
+            String[] logicalPath = info.getLogicalColumn().getNames();
+            String[] physicalPath = info.getPhysicalColumn().getNames();
+            if (logicalPath.length != 1 || physicalPath.length != 1) {
+                throw new DorisConnectorException(
+                        "Nested struct Liquid Clustering columns are not supported yet: "
+                                + info.getLogicalColumn());
+            }
+            String logicalName = logicalPath[0];
+            DataType type = info.getDataType();
+            if (!isSupportedClusteringScalar(type)) {
+                throw new DorisConnectorException(
+                        "Unsupported Liquid Clustering column type for '" + logicalName + "': " + type);
+            }
+            if (!writeSchema.hasDataSkippingBounds(logicalName)) {
+                throw new DorisConnectorException(
+                        "Cannot OPTIMIZE Liquid Clustering column '" + logicalName
+                                + "' because Delta data skipping min/max statistics are not collected on it");
+            }
+            resolved.add(new ResolvedColumn(
+                    logicalName,
+                    physicalPath[0],
+                    type,
+                    DeltaLakeTypeMapping.toConnectorType(type, mapTimestampTz, mapVarbinary)));
+        }
+        return List.copyOf(resolved);
+    }
+
     static boolean isSupportedClusteringScalar(DataType type) {
         if (type instanceof StringType str) {
             return str.isUTF8BinaryCollated();
@@ -216,6 +252,8 @@ final class DeltaClusteringSampler {
                 }
                 if (algorithm == ConnectorRewriteClusteringSpec.Algorithm.ZORDER) {
                     sampledSpaceKeys.add(zorderInterleave(coords));
+                } else if (algorithm == ConnectorRewriteClusteringSpec.Algorithm.HILBERT) {
+                    sampledSpaceKeys.add(hilbertEncode(DEFAULT_HILBERT_BITS, coords));
                 } else {
                     throw new DorisConnectorException("Unsupported clustering algorithm: " + algorithm);
                 }
@@ -242,6 +280,84 @@ final class DeltaClusteringSampler {
                 int raw = coords[d];
                 int clamped = raw <= 0 ? 0 : Math.min(raw, 65535);
                 if (((clamped >>> bit) & 1) != 0) {
+                    out[outBitPos >>> 3] |= (byte) (1 << (7 - (outBitPos & 7)));
+                }
+                ++outBitPos;
+            }
+        }
+        return out;
+    }
+
+    static byte[] hilbertEncode(int numBits, int[] coords) {
+        int dims = coords.length;
+        int maxCoord = (1 << numBits) - 1;
+        if (dims == 1) {
+            int raw = coords[0];
+            int v = raw <= 0 ? 0 : Math.min(raw, maxCoord);
+            return new byte[] {
+                    (byte) ((v >>> 24) & 0xFF),
+                    (byte) ((v >>> 16) & 0xFF),
+                    (byte) ((v >>> 8) & 0xFF),
+                    (byte) (v & 0xFF)
+            };
+        }
+
+        int[] x = new int[dims];
+        for (int d = 0; d < dims; ++d) {
+            int raw = coords[d];
+            x[d] = raw <= 0 ? 0 : Math.min(raw, maxCoord);
+        }
+
+        if (numBits > 1) {
+            int m = 1 << (numBits - 1);
+            for (int q = m; q > 1; q >>>= 1) {
+                int p = q - 1;
+                for (int i = 0; i < dims; ++i) {
+                    if ((x[i] & q) != 0) {
+                        x[0] ^= p;
+                    } else {
+                        int t = (x[0] ^ x[i]) & p;
+                        x[0] ^= t;
+                        x[i] ^= t;
+                    }
+                }
+            }
+            for (int i = 1; i < dims; ++i) {
+                x[i] ^= x[i - 1];
+            }
+            int t = 0;
+            for (int q = m; q > 1; q >>>= 1) {
+                if ((x[dims - 1] & q) != 0) {
+                    t ^= (q - 1);
+                }
+            }
+            for (int i = 0; i < dims; ++i) {
+                x[i] ^= t;
+            }
+        }
+
+        int totalBits = numBits * dims;
+        if (totalBits <= 64) {
+            long index = 0L;
+            for (int b = numBits - 1; b >= 0; --b) {
+                for (int d = 0; d < dims; ++d) {
+                    index = (index << 1) | ((x[d] >>> b) & 1L);
+                }
+            }
+            byte[] out = new byte[8];
+            for (int byteIdx = 7; byteIdx >= 0; --byteIdx) {
+                out[byteIdx] = (byte) (index & 0xFFL);
+                index >>>= 8;
+            }
+            return out;
+        }
+
+        int outBytes = (totalBits + 7) >>> 3;
+        byte[] out = new byte[outBytes];
+        int outBitPos = outBytes * 8 - totalBits;
+        for (int b = numBits - 1; b >= 0; --b) {
+            for (int d = 0; d < dims; ++d) {
+                if (((x[d] >>> b) & 1) != 0) {
                     out[outBitPos >>> 3] |= (byte) (1 << (7 - (outBitPos & 7)));
                 }
                 ++outBitPos;

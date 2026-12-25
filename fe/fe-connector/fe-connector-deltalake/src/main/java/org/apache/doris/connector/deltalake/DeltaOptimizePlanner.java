@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 
 /**
  * Plans distributed Delta Lake {@code OPTIMIZE} compaction groups (bin-packing small and high-DV
@@ -56,6 +57,7 @@ final class DeltaOptimizePlanner {
     static final String SCOPE_PLAN_KEY = "deltalake.optimize.plan";
     static final String SCOPE_PREVIEW_KEY = "deltalake.optimize.preview";
     static final double DEFAULT_MAX_DELETED_ROWS_RATIO = 0.05;
+    static final long DEFAULT_MIN_CUBE_SIZE_FLOOR_BYTES = 16L << 30;
 
     private static final List<ConnectorColumn> EXECUTE_COLUMNS = List.of(
             column("path", StringType.STRING),
@@ -283,6 +285,7 @@ final class DeltaOptimizePlanner {
 
             List<ClusteringColumnInfo> liquidCols = DeltaKernelCompat.clusteringColumns(pinned);
             boolean isLiquidTable = !liquidCols.isEmpty();
+            List<DeltaClusteringSampler.ResolvedColumn> resolvedLiquid = List.of();
             if (isLiquidTable) {
                 if (whereCondition != null) {
                     throw new DorisConnectorException(
@@ -292,9 +295,9 @@ final class DeltaOptimizePlanner {
                     throw new DorisConnectorException(
                             "Delta OPTIMIZE zorder_by is not supported on Liquid Clustering tables");
                 }
-                throw new DorisConnectorException("Delta OPTIMIZE Liquid Clustering is not implemented yet");
-            }
-            if (request.full() || request.minCubeSizeBytes() != null) {
+                resolvedLiquid = DeltaClusteringSampler.resolveLiquidColumns(pinned, liquidCols,
+                        properties.isMapTimestampTz(), properties.isMapVarbinary());
+            } else if (request.full() || request.minCubeSizeBytes() != null) {
                 throw new DorisConnectorException("Delta OPTIMIZE 'full' and 'min_cube_size_bytes' "
                         + "are only supported on Liquid Clustering tables");
             }
@@ -334,16 +337,27 @@ final class DeltaOptimizePlanner {
 
             boolean rowTracking = DeltaKernelCompat.rowTrackingEnabled(pinned);
             List<DeltaKernelCompat.OptimizeSourceFile> activeFiles =
-                    DeltaKernelCompat.collectActiveOptimizeFiles(engine, pinned, false, rowTracking);
+                    DeltaKernelCompat.collectActiveOptimizeFiles(engine, pinned, isLiquidTable, rowTracking);
 
             String qualifiedRoot = qualifyRoot(storage.io(), tablePath);
-            String planStrategy = resolvedZOrder.isEmpty() ? "BIN_PACK" : "ZORDER";
-            List<PlannedGroup> plannedGroups = resolvedZOrder.isEmpty()
-                    ? planBinPackGroups(pinned, zone, activeFiles, partitionFilter, targetFileSizeBytes,
-                            minFileSizeBytes, request.maxDeletedRowsRatio(), rowTracking)
-                    : planZOrderGroups(engine, storage.io(), tablePath, pinned, zone, activeFiles,
-                            partitionFilter, targetFileSizeBytes, rowTracking, resolvedZOrder,
-                            properties.isMapTimestampTz(), request.dryRun());
+            String planStrategy;
+            List<PlannedGroup> plannedGroups;
+            if (isLiquidTable) {
+                planStrategy = "LIQUID";
+                plannedGroups = planLiquidGroups(engine, storage.io(), tablePath, pinned, zone,
+                        activeFiles, targetFileSizeBytes, request.minCubeSizeBytes(), request.full(),
+                        request.maxDeletedRowsRatio(), rowTracking, resolvedLiquid,
+                        properties.isMapTimestampTz(), request.dryRun());
+            } else if (!resolvedZOrder.isEmpty()) {
+                planStrategy = "ZORDER";
+                plannedGroups = planZOrderGroups(engine, storage.io(), tablePath, pinned, zone,
+                        activeFiles, partitionFilter, targetFileSizeBytes, rowTracking, resolvedZOrder,
+                        properties.isMapTimestampTz(), request.dryRun());
+            } else {
+                planStrategy = "BIN_PACK";
+                plannedGroups = planBinPackGroups(pinned, zone, activeFiles, partitionFilter,
+                        targetFileSizeBytes, minFileSizeBytes, request.maxDeletedRowsRatio(), rowTracking);
+            }
 
             if (request.dryRun()) {
                 ConnectorProcedureResult preview = renderDryRun(plannedGroups);
@@ -378,7 +392,7 @@ final class DeltaOptimizePlanner {
                     rowTracking,
                     whereExpr == null ? "[]" : "[\"" + whereExpr + "\"]",
                     resolvedZOrder.stream().map(DeltaClusteringSampler.ResolvedColumn::logicalName).toList(),
-                    List.of(),
+                    resolvedLiquid.stream().map(DeltaClusteringSampler.ResolvedColumn::logicalName).toList(),
                     List.copyOf(plannedGroups),
                     Map.copyOf(sourcesByPath),
                     Map.copyOf(groupsById));
@@ -514,6 +528,208 @@ final class DeltaOptimizePlanner {
                         null,
                         spiGroup));
             }
+        }
+        return result;
+    }
+
+    private static List<PlannedGroup> planLiquidGroups(
+            Engine engine,
+            DeltaLakeFileIO fileIO,
+            String tablePath,
+            Snapshot pinned,
+            ZoneId zone,
+            List<DeltaKernelCompat.OptimizeSourceFile> activeFiles,
+            long targetFileSizeBytes,
+            Long requestedMinCubeSizeBytes,
+            boolean full,
+            double maxDeletedRowsRatio,
+            boolean rowTracking,
+            List<DeltaClusteringSampler.ResolvedColumn> liquidColumns,
+            boolean mapTimestampTz,
+            boolean dryRun) throws IOException {
+        if (activeFiles.isEmpty()) {
+            return List.of();
+        }
+        long minCubeSizeBytes = requestedMinCubeSizeBytes != null
+                ? requestedMinCubeSizeBytes
+                : Math.max(Math.multiplyExact(2L, targetFileSizeBytes), DEFAULT_MIN_CUBE_SIZE_FLOOR_BYTES);
+        long targetCubeSizeBytes = Math.max(minCubeSizeBytes, Math.multiplyExact(100L, targetFileSizeBytes));
+        long watermark = rowTracking ? DeltaLakeDeleteConflictChecker.highWatermark(pinned) : -1L;
+
+        List<String> logicalColNames = liquidColumns.stream()
+                .map(DeltaClusteringSampler.ResolvedColumn::logicalName)
+                .toList();
+        String expectedZcubeColsJson = DeltaKernelCompat.OptimizeFiles.formatStringListJson(logicalColNames);
+
+        Map<String, List<DeltaKernelCompat.OptimizeSourceFile>> matchingZcubes = new LinkedHashMap<>();
+        Map<String, Long> zcubeSizes = new LinkedHashMap<>();
+        Set<String> highDvZcubes = new LinkedHashSet<>();
+        List<DeltaKernelCompat.OptimizeSourceFile> unclusteredFiles = new ArrayList<>();
+        boolean anySelectedHighDv = false;
+
+        for (DeltaKernelCompat.OptimizeSourceFile file : activeFiles) {
+            boolean highDv = false;
+            if (file.hasDv() && file.dvCardinality() > 0L) {
+                long totalRows = file.numRecords().orElseThrow(() -> new DorisConnectorException(
+                        "Missing physical row count for DV-bearing Delta file: " + file.rawPath()));
+                if (file.dvCardinality() > totalRows) {
+                    throw new DorisConnectorException("Invalid Delta DV cardinality exceeding physical row count: "
+                            + file.rawPath());
+                }
+                double ratio = totalRows == 0L ? 1.0 : ((double) file.dvCardinality()) / ((double) totalRows);
+                highDv = ratio > maxDeletedRowsRatio;
+            }
+            if (rowTracking) {
+                long baseId = file.baseRowId().orElse(-1L);
+                long defaultVer = file.defaultRowCommitVersion().orElse(-1L);
+                long totalRows = file.numRecords().orElse(-1L);
+                if (baseId < 0L || defaultVer < 0L || totalRows < 0L
+                        || (totalRows > 0L && totalRows - 1L > watermark - baseId)) {
+                    throw new DorisConnectorException(
+                            "Invalid Delta row tracking metadata for OPTIMIZE source file: " + file.rawPath());
+                }
+            }
+
+            String provider = file.clusteringProvider();
+            String zcubeId = file.tags().get("ZCUBE_ID");
+            String zcubeCols = file.tags().get("ZCUBE_ZORDER_BY");
+            if ("liquid".equals(provider)
+                    && zcubeId != null && !zcubeId.isBlank()
+                    && expectedZcubeColsJson.equals(zcubeCols)) {
+                matchingZcubes.computeIfAbsent(zcubeId, ignored -> new ArrayList<>()).add(file);
+                zcubeSizes.merge(zcubeId, file.sizeBytes(), Math::addExact);
+                if (highDv) {
+                    highDvZcubes.add(zcubeId);
+                }
+            } else {
+                unclusteredFiles.add(file);
+                if (highDv) {
+                    anySelectedHighDv = true;
+                }
+            }
+        }
+
+        List<DeltaKernelCompat.OptimizeSourceFile> selected = new ArrayList<>();
+        Set<String> selectedZcubeIds = new LinkedHashSet<>();
+        if (full) {
+            for (var entry : matchingZcubes.entrySet()) {
+                selectedZcubeIds.add(entry.getKey());
+                List<DeltaKernelCompat.OptimizeSourceFile> zfiles = new ArrayList<>(entry.getValue());
+                zfiles.sort(Comparator.comparing(DeltaKernelCompat.OptimizeSourceFile::rawPath));
+                selected.addAll(zfiles);
+            }
+            unclusteredFiles.sort(Comparator.comparing(DeltaKernelCompat.OptimizeSourceFile::rawPath));
+            selected.addAll(unclusteredFiles);
+        } else {
+            for (var entry : matchingZcubes.entrySet()) {
+                String zid = entry.getKey();
+                long cubeBytes = zcubeSizes.getOrDefault(zid, 0L);
+                boolean cubeHighDv = highDvZcubes.contains(zid);
+                if (cubeBytes < minCubeSizeBytes || cubeHighDv) {
+                    selectedZcubeIds.add(zid);
+                    if (cubeHighDv) {
+                        anySelectedHighDv = true;
+                    }
+                    List<DeltaKernelCompat.OptimizeSourceFile> zfiles = new ArrayList<>(entry.getValue());
+                    zfiles.sort(Comparator.comparing(DeltaKernelCompat.OptimizeSourceFile::rawPath));
+                    selected.addAll(zfiles);
+                }
+            }
+            unclusteredFiles.sort(Comparator.comparing(DeltaKernelCompat.OptimizeSourceFile::rawPath));
+            selected.addAll(unclusteredFiles);
+
+            // Idempotency rule: a single existing healthy partial ZCube with no new unclustered files
+            // and no high-DV files is already clustered and must not rewrite itself on repeated runs.
+            if (unclusteredFiles.isEmpty() && !anySelectedHighDv && selectedZcubeIds.size() <= 1) {
+                return List.of();
+            }
+        }
+
+        if (selected.isEmpty()) {
+            return List.of();
+        }
+
+        // Pack selected files into ZCube groups bounded by targetCubeSizeBytes.
+        List<List<DeltaKernelCompat.OptimizeSourceFile>> cubeBins = new ArrayList<>();
+        List<DeltaKernelCompat.OptimizeSourceFile> currentCube = new ArrayList<>();
+        long currentCubeBytes = 0L;
+        for (DeltaKernelCompat.OptimizeSourceFile file : selected) {
+            long sz = file.sizeBytes();
+            if (!currentCube.isEmpty() && currentCubeBytes > targetCubeSizeBytes - sz) {
+                cubeBins.add(currentCube);
+                currentCube = new ArrayList<>();
+                currentCubeBytes = 0L;
+            }
+            currentCube.add(file);
+            currentCubeBytes = Math.addExact(currentCubeBytes, sz);
+        }
+        if (!currentCube.isEmpty()) {
+            cubeBins.add(currentCube);
+        }
+
+        List<PlannedGroup> result = new ArrayList<>(cubeBins.size());
+        int groupSeq = 0;
+        for (List<DeltaKernelCompat.OptimizeSourceFile> cubeFiles : cubeBins) {
+            String groupId = "group-" + (groupSeq++);
+            String zcubeId = UUID.randomUUID().toString();
+            Set<String> rawPaths = new LinkedHashSet<>(cubeFiles.size());
+            long totalBytes = 0L;
+            int dvFiles = 0;
+            long deletedRows = 0L;
+            long expectedSurviving = 0L;
+            boolean allCountsKnown = true;
+            for (DeltaKernelCompat.OptimizeSourceFile f : cubeFiles) {
+                rawPaths.add(f.rawPath());
+                totalBytes = Math.addExact(totalBytes, f.sizeBytes());
+                if (f.hasDv()) {
+                    dvFiles++;
+                    deletedRows = Math.addExact(deletedRows, f.dvCardinality());
+                }
+                if (f.numRecords().isPresent()) {
+                    long live = f.numRecords().getAsLong() - f.dvCardinality();
+                    if (live < 0L) {
+                        throw new DorisConnectorException("Negative live row count in " + f.rawPath());
+                    }
+                    expectedSurviving = Math.addExact(expectedSurviving, live);
+                } else {
+                    allCountsKnown = false;
+                }
+            }
+
+            ConnectorRewriteClusteringSpec clusteringSpec = dryRun
+                    ? null
+                    : DeltaClusteringSampler.buildSpec(
+                            engine,
+                            fileIO,
+                            tablePath,
+                            cubeFiles,
+                            totalBytes,
+                            targetFileSizeBytes,
+                            ConnectorRewriteClusteringSpec.Algorithm.HILBERT,
+                            liquidColumns,
+                            mapTimestampTz,
+                            zone);
+
+            ConnectorRewriteGroup spiGroup = new ConnectorRewriteGroup(
+                    rawPaths,
+                    cubeFiles.size(),
+                    totalBytes,
+                    dvFiles,
+                    groupId,
+                    rowTracking,
+                    clusteringSpec);
+            result.add(new PlannedGroup(
+                    groupId,
+                    "{}",
+                    Map.of(),
+                    "LIQUID",
+                    List.copyOf(cubeFiles),
+                    totalBytes,
+                    dvFiles,
+                    deletedRows,
+                    allCountsKnown ? expectedSurviving : -1L,
+                    zcubeId,
+                    spiGroup));
         }
         return result;
     }

@@ -245,4 +245,92 @@ TEST(FunctionDeltaClusteringTest, ZorderKeyBitInterleavingAndNullClamping) {
     EXPECT_EQ(std::string("\xFF\xFF\xFF\xFF", 4), out.get_data_at(2).to_string());
 }
 
+TEST(FunctionDeltaClusteringTest, HilbertKeyAdjacency1D2D3DAndWideFallback) {
+    DataTypePtr int_type = std::make_shared<DataTypeInt32>();
+    DataTypePtr ret_type = std::make_shared<DataTypeVarbinary>();
+    delta_clustering::UnsignedBytesLess less;
+
+    // 1. 2D 8x8 grid (num_bits = 3, 64 points): sorting by delta_hilbert_key must produce a
+    // Hamiltonian path where every consecutive pair has Manhattan distance == 1!
+    {
+        auto bits_col = ColumnInt32::create();
+        bits_col->insert_value(3);
+        ColumnPtr bits_const = ColumnConst::create(std::move(bits_col), 64);
+        auto x_col = ColumnInt32::create();
+        auto y_col = ColumnInt32::create();
+        std::vector<std::pair<int, int>> pts;
+        for (int x = 0; x < 8; ++x) {
+            for (int y = 0; y < 8; ++y) {
+                x_col->insert_value(x);
+                y_col->insert_value(y);
+                pts.emplace_back(x, y);
+            }
+        }
+        Block block {{bits_const, int_type, "bits"},
+                     {std::move(x_col), int_type, "x"},
+                     {std::move(y_col), int_type, "y"}};
+        auto args = block.get_columns_with_type_and_name();
+        FunctionBasePtr fn =
+                SimpleFunctionFactory::instance().get_function("delta_hilbert_key", args, ret_type);
+        ASSERT_NE(nullptr, fn);
+        block.insert({nullptr, ret_type, "hkey"});
+        ASSERT_TRUE(fn->execute(nullptr, block, ColumnNumbers {0, 1, 2}, 3, 64).ok());
+
+        const auto& out = assert_cast<const ColumnVarbinary&>(*block.get_by_position(3).column);
+        ASSERT_EQ(64, out.size());
+        std::vector<std::pair<std::string, std::pair<int, int>>> keyed;
+        for (size_t i = 0; i < 64; ++i) {
+            std::string k = out.get_data_at(i).to_string();
+            EXPECT_EQ(8U, k.size());
+            keyed.emplace_back(std::move(k), pts[i]);
+        }
+        std::sort(keyed.begin(), keyed.end(),
+                  [&](const auto& a, const auto& b) { return less(a.first, b.first); });
+        for (size_t i = 1; i < keyed.size(); ++i) {
+            EXPECT_TRUE(less(keyed[i - 1].first, keyed[i].first));
+            const int dist = std::abs(keyed[i].second.first - keyed[i - 1].second.first) +
+                             std::abs(keyed[i].second.second - keyed[i - 1].second.second);
+            EXPECT_EQ(1, dist) << "Step " << i - 1 << " -> " << i;
+        }
+    }
+
+    // 2. 3D 4x4x4 grid (num_bits = 2, 64 points): every consecutive step has 3D Manhattan distance == 1!
+    {
+        std::vector<std::pair<std::string, std::array<int, 3>>> keyed;
+        uint8_t buf[8];
+        for (int x = 0; x < 4; ++x) {
+            for (int y = 0; y < 4; ++y) {
+                for (int z = 0; z < 4; ++z) {
+                    int32_t c[3] {x, y, z};
+                    delta_clustering::hilbert_encode(2, c, 3, buf);
+                    keyed.emplace_back(std::string(reinterpret_cast<char*>(buf), 8),
+                                       std::array<int, 3> {x, y, z});
+                }
+            }
+        }
+        std::sort(keyed.begin(), keyed.end(),
+                  [&](const auto& a, const auto& b) { return less(a.first, b.first); });
+        for (size_t i = 1; i < keyed.size(); ++i) {
+            EXPECT_TRUE(less(keyed[i - 1].first, keyed[i].first));
+            const int dist = std::abs(keyed[i].second[0] - keyed[i - 1].second[0]) +
+                             std::abs(keyed[i].second[1] - keyed[i - 1].second[1]) +
+                             std::abs(keyed[i].second[2] - keyed[i - 1].second[2]);
+            EXPECT_EQ(1, dist);
+        }
+    }
+
+    // 3. Wide multi-word fallback (dims = 8, num_bits = 10 -> 80 bits = 10 bytes > 64 bits).
+    {
+        EXPECT_EQ(10U, delta_clustering::hilbert_byte_length(10, 8));
+        uint8_t lo[10];
+        uint8_t hi[10];
+        int32_t c_lo[8] {0, 0, 0, 0, 0, 0, 0, 0};
+        int32_t c_hi[8] {1023, 0, 0, 0, 0, 0, 0, 0};
+        delta_clustering::hilbert_encode(10, c_lo, 8, lo);
+        delta_clustering::hilbert_encode(10, c_hi, 8, hi);
+        EXPECT_TRUE(less(std::string_view(reinterpret_cast<char*>(lo), 10),
+                         std::string_view(reinterpret_cast<char*>(hi), 10)));
+    }
+}
+
 } // namespace doris

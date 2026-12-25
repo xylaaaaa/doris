@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaHilbertKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaRangeBucket;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaZorderKey;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -101,5 +102,18 @@ public class ConnectorRewriteClusteringProjectorTest {
         Assertions.assertTrue(((Alias) outer.getProjects().get(4)).child() instanceof DeltaRangeBucket);
         LogicalProject<?> inner = (LogicalProject<?>) outer.child();
         Assertions.assertTrue(((Alias) inner.getProjects().get(4)).child() instanceof DeltaZorderKey);
+
+        ConnectorRewriteClusteringSpec hilbertSpec = new ConnectorRewriteClusteringSpec(
+                ConnectorRewriteClusteringSpec.Algorithm.HILBERT,
+                List.of(new ConnectorRewriteClusteringSpec.ColumnInput("x", List.of(ConnectorLiteral.ofInt(5)))),
+                10,
+                List.of(),
+                "__DORIS_DELTA_WRITER_BUCKET__",
+                "__DORIS_DELTA_SPACE_KEY__");
+        stmtCtx.setRewriteClusteringSpec(hilbertSpec);
+        LogicalProject<?> hilbertOuter = (LogicalProject<?>) ConnectorRewriteClusteringProjector
+                .projectIfPresent(stmtCtx, source);
+        LogicalProject<?> hilbertInner = (LogicalProject<?>) hilbertOuter.child();
+        Assertions.assertTrue(((Alias) hilbertInner.getProjects().get(4)).child() instanceof DeltaHilbertKey);
     }
 }

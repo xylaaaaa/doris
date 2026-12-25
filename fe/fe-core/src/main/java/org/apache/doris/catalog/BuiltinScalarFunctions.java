@@ -190,6 +190,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Decode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DecodeAsVarchar;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeduplicateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Degrees;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaHilbertKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaRangeBucket;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DeltaZorderKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Dexp;
@@ -803,6 +804,7 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(DecodeAsVarchar.class, "decode_as_varchar"),
             scalar(DeduplicateMap.class, "deduplicate_map"),
             scalar(Degrees.class, "degrees"),
+            scalar(DeltaHilbertKey.class, "delta_hilbert_key"),
             scalar(DeltaRangeBucket.class, "delta_range_bucket"),
             scalar(DeltaZorderKey.class, "delta_zorder_key"),
             scalar(Dexp.class, "dexp"),
