@@ -72,6 +72,7 @@ private:
     const TDeltaLakeTableSink& _sink;
     const schema::external::TSchema& _input_schema;
     std::optional<ImageOutput> _images;
+    bool _rewrite_row_tracking = false;
     VExprContextSPtrs _file_exprs;
     schema::external::TSchema _file_schema;
     schema::external::TSchema _cdc_schema;

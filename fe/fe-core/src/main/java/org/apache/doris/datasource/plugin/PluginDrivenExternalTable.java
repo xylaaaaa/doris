@@ -1050,7 +1050,14 @@ public class PluginDrivenExternalTable extends ExternalTable {
     @Override
     protected boolean needInternalHiddenColumns() {
         ConnectContext ctx = ConnectContext.get();
-        return ctx != null && ctx.needsSyntheticWriteColForTable(getId());
+        if (ctx == null) {
+            return false;
+        }
+        if (ctx.needsSyntheticWriteColForTable(getId())) {
+            return true;
+        }
+        return ctx.getStatementContext() != null
+                && ctx.getStatementContext().isRewriteIncludeSyntheticPassthrough();
     }
 
     /**

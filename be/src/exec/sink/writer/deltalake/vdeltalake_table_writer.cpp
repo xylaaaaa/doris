@@ -309,10 +309,22 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
         return Status::InvalidArgument("Delta Lake append writer cannot handle write mode {}",
                                        static_cast<int>(_sink.write_mode));
     }
+    if (!_images && (_sink.__isset.materialized_row_id_column_name !=
+                     _sink.__isset.materialized_row_commit_version_column_name)) {
+        return Status::InvalidArgument(
+                "Delta Lake rewrite row tracking requires both materialized tracking column names");
+    }
+    _rewrite_row_tracking = !_images && _sink.__isset.materialized_row_id_column_name &&
+                            _sink.__isset.materialized_row_commit_version_column_name;
+    if (_rewrite_row_tracking && (_sink.materialized_row_id_column_name.empty() ||
+                                  _sink.materialized_row_commit_version_column_name.empty())) {
+        return Status::InvalidArgument("Empty Delta materialized row tracking column name");
+    }
     const auto& fields = _input_schema.root_field.fields;
+    const size_t expected_extra = _images ? 2 : (_rewrite_row_tracking ? 2 : 0);
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
         !_sink.__isset.file_type || fields.empty() ||
-        fields.size() + (_images ? 2 : 0) != _exprs.size()) {
+        fields.size() + expected_extra != _exprs.size()) {
         return Status::InvalidArgument(
                 "Invalid Delta Lake sink output path, file type or write schema");
     }
@@ -369,6 +381,14 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
             append_hidden(_file_schema, _sink.materialized_row_id_column_name,
                           TPrimitiveType::BIGINT);
         }
+    } else if (_rewrite_row_tracking) {
+        // Distributed OPTIMIZE (dataChange=false) preserves both the stable row ID and
+        // the original row commit version of every surviving row in hidden physical columns.
+        append_hidden(_file_schema, _sink.materialized_row_id_column_name, TPrimitiveType::BIGINT);
+        _file_exprs.push_back(_exprs[fields.size()]);
+        append_hidden(_file_schema, _sink.materialized_row_commit_version_column_name,
+                      TPrimitiveType::BIGINT);
+        _file_exprs.push_back(_exprs[fields.size() + 1]);
     }
     _target_size = _sink.__isset.target_file_size_bytes ? _sink.target_file_size_bytes : 128L << 20;
     if (_target_size <= 0) {
@@ -388,8 +408,9 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     const auto& fields = _input_schema.root_field.fields;
     const auto& indices = _sink.partition_column_indices;
     // A prepared after-image has user columns followed by the optional stable ID and
-    // a one-byte update flag. Both follow the same partition permutation as the data.
-    const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name : 0;
+    // a one-byte update flag; distributed OPTIMIZE appends both tracking columns.
+    const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name
+                                 : (_rewrite_row_tracking ? 2 : 0);
     if (block.columns() != fields.size() + extra) {
         return Status::InvalidArgument("Delta input has {} columns, expected {}", block.columns(),
                                        fields.size() + extra);
@@ -407,7 +428,7 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     }
     {
         SCOPED_TIMER(_validate_time);
-        if (_images) {
+        if (extra > 0) {
             Block values = block;
             values.erase_tail(fields.size());
             RETURN_IF_ERROR(deltalake::validate_write_block(_input_schema, values));
