@@ -65,7 +65,10 @@ private:
     Status _finish(const Key& key, Partition& partition);
     Status _finish_file(const Key& key, VDeltaLakePartitionWriter& writer, bool cdc,
                         int64_t updates);
-    Status _write_partition(const Key& key, Block& block);
+    Status _write_partition_bucketed(const Key& key, Block& block,
+                                     const PaddedPODArray<Int32>* buckets);
+    Status _write_partition(const Key& key, Block& block,
+                            std::optional<int32_t> bucket = std::nullopt);
     Status _write_images(Partition& partition, Block& block);
 
     const std::shared_ptr<const TDeltaLakeTableSink> _spec;
@@ -73,6 +76,7 @@ private:
     const schema::external::TSchema& _input_schema;
     std::optional<ImageOutput> _images;
     bool _rewrite_row_tracking = false;
+    bool _clustered_rewrite = false;
     VExprContextSPtrs _file_exprs;
     schema::external::TSchema _file_schema;
     schema::external::TSchema _cdc_schema;

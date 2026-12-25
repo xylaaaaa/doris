@@ -61,6 +61,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -712,12 +713,16 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 throw new DorisConnectorException(
                         "Connector does not provide a write plan for target " + getName());
             }
-            return withPluginContextClassLoader(provider, () -> new ConnectorWritePlanContext(
-                    session, metadata, handle, provider,
-                    provider.getWriteDistribution(session, handle), provider.requiresParallelWrite(),
-                    provider.requiresPartitionLocalSort(), provider.requiresPartitionHashWrite(),
-                    provider.requiresFullSchemaWriteOrder(),
-                    ConnectContext.get().getStatementContext().getBeExecVersion()));
+            return withPluginContextClassLoader(provider, () -> {
+                StatementContext stmtCtx = ConnectContext.get().getStatementContext();
+                return new ConnectorWritePlanContext(
+                        session, metadata, handle, provider,
+                        provider.getWriteDistribution(session, handle), provider.requiresParallelWrite(),
+                        provider.requiresPartitionLocalSort(), provider.requiresPartitionHashWrite(),
+                        provider.requiresFullSchemaWriteOrder(),
+                        stmtCtx.getBeExecVersion(),
+                        stmtCtx.getRewriteClusteringSpec());
+            });
         });
     }
 

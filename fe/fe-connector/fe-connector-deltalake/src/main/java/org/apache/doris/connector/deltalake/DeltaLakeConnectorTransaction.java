@@ -197,6 +197,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         return optimizePlan != null && optimizePlan.rowTrackingEnabled();
     }
 
+    synchronized boolean optimizeClustered() {
+        return optimizePlan != null && !"BIN_PACK".equals(optimizePlan.strategy());
+    }
+
     synchronized long optimizeTargetFileSizeBytes() {
         if (optimizePlan == null) {
             throw new DorisConnectorException("Delta transaction is not an OPTIMIZE transaction");

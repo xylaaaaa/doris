@@ -175,6 +175,27 @@ final class DeltaLakeWriteSchema {
         return materialized;
     }
 
+    boolean hasDataSkippingBounds(String logicalTopLevelColumn) {
+        if (!collect) {
+            return false;
+        }
+        for (Leaf leaf : indexed.values()) {
+            String[] names = leaf.logical().getNames();
+            if (names.length == 1 && names[0].equals(logicalTopLevelColumn) && leaf.hasBounds()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    String physicalTopLevelName(String logicalTopLevelColumn) {
+        int ordinal = logicalSchema.indexOf(logicalTopLevelColumn);
+        if (ordinal < 0) {
+            throw new DorisConnectorException("Unknown Delta column: " + logicalTopLevelColumn);
+        }
+        return fileSchema.getRootField().getFields().get(ordinal).getFieldPtr().getName();
+    }
+
     void configure(TDeltaLakeTableSink sink) {
         sink.setWriteSchema(fileSchema);
         sink.setColumnMappingMode(mode);

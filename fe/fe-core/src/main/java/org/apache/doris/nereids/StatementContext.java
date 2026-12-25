@@ -38,6 +38,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteClusteringSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -439,6 +440,7 @@ public class StatementContext implements Closeable {
     private ConnectorTransaction rewriteSharedTransaction = null;
     private String rewriteGroupId = null;
     private boolean rewriteIncludeSyntheticPassthrough = false;
+    private ConnectorRewriteClusteringSpec rewriteClusteringSpec = null;
     private boolean hasNestedColumns;
     private boolean queryStatsRecorded = false;
 
@@ -2501,6 +2503,14 @@ public class StatementContext implements Closeable {
 
     public boolean isRewriteIncludeSyntheticPassthrough() {
         return this.rewriteIncludeSyntheticPassthrough;
+    }
+
+    public void setRewriteClusteringSpec(ConnectorRewriteClusteringSpec rewriteClusteringSpec) {
+        this.rewriteClusteringSpec = rewriteClusteringSpec;
+    }
+
+    public ConnectorRewriteClusteringSpec getRewriteClusteringSpec() {
+        return this.rewriteClusteringSpec;
     }
 
     public boolean hasNestedColumns() {

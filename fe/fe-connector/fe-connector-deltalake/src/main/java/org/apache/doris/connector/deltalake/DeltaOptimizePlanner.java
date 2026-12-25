@@ -22,11 +22,13 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteClusteringSpec;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.clustering.ClusteringColumnInfo;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StringType;
@@ -279,12 +281,28 @@ final class DeltaOptimizePlanner {
                     DeltaKernelCompat.tableFeatures(pinned).contains("catalogManaged"));
             DeltaKernelCompat.validateAppend(pinned, properties.getCatalogType());
 
-            if (!request.zorderColumns().isEmpty()) {
-                throw new DorisConnectorException("Delta OPTIMIZE zorder_by is not implemented yet");
+            List<ClusteringColumnInfo> liquidCols = DeltaKernelCompat.clusteringColumns(pinned);
+            boolean isLiquidTable = !liquidCols.isEmpty();
+            if (isLiquidTable) {
+                if (whereCondition != null) {
+                    throw new DorisConnectorException(
+                            "Delta OPTIMIZE WHERE predicate is not supported on Liquid Clustering tables");
+                }
+                if (!request.zorderColumns().isEmpty()) {
+                    throw new DorisConnectorException(
+                            "Delta OPTIMIZE zorder_by is not supported on Liquid Clustering tables");
+                }
+                throw new DorisConnectorException("Delta OPTIMIZE Liquid Clustering is not implemented yet");
             }
             if (request.full() || request.minCubeSizeBytes() != null) {
-                throw new DorisConnectorException("Delta OPTIMIZE Liquid Clustering options are not implemented yet");
+                throw new DorisConnectorException("Delta OPTIMIZE 'full' and 'min_cube_size_bytes' "
+                        + "are only supported on Liquid Clustering tables");
             }
+
+            List<DeltaClusteringSampler.ResolvedColumn> resolvedZOrder = request.zorderColumns().isEmpty()
+                    ? List.of()
+                    : DeltaClusteringSampler.resolveZOrderColumns(pinned, request.zorderColumns(),
+                            properties.isMapTimestampTz(), properties.isMapVarbinary());
 
             ZoneId zone = DeltaLakePartitionValues.sessionZone(session);
             DeltaLakeMetadataDelete partitionFilter = null;
@@ -319,9 +337,13 @@ final class DeltaOptimizePlanner {
                     DeltaKernelCompat.collectActiveOptimizeFiles(engine, pinned, false, rowTracking);
 
             String qualifiedRoot = qualifyRoot(storage.io(), tablePath);
-            List<PlannedGroup> plannedGroups = planBinPackGroups(
-                    pinned, zone, activeFiles, partitionFilter, targetFileSizeBytes, minFileSizeBytes,
-                    request.maxDeletedRowsRatio(), rowTracking);
+            String planStrategy = resolvedZOrder.isEmpty() ? "BIN_PACK" : "ZORDER";
+            List<PlannedGroup> plannedGroups = resolvedZOrder.isEmpty()
+                    ? planBinPackGroups(pinned, zone, activeFiles, partitionFilter, targetFileSizeBytes,
+                            minFileSizeBytes, request.maxDeletedRowsRatio(), rowTracking)
+                    : planZOrderGroups(engine, storage.io(), tablePath, pinned, zone, activeFiles,
+                            partitionFilter, targetFileSizeBytes, rowTracking, resolvedZOrder,
+                            properties.isMapTimestampTz(), request.dryRun());
 
             if (request.dryRun()) {
                 ConnectorProcedureResult preview = renderDryRun(plannedGroups);
@@ -352,10 +374,10 @@ final class DeltaOptimizePlanner {
                     table,
                     pinned,
                     targetFileSizeBytes,
-                    "BIN_PACK",
+                    planStrategy,
                     rowTracking,
                     whereExpr == null ? "[]" : "[\"" + whereExpr + "\"]",
-                    List.of(),
+                    resolvedZOrder.stream().map(DeltaClusteringSampler.ResolvedColumn::logicalName).toList(),
                     List.of(),
                     List.copyOf(plannedGroups),
                     Map.copyOf(sourcesByPath),
@@ -492,6 +514,118 @@ final class DeltaOptimizePlanner {
                         null,
                         spiGroup));
             }
+        }
+        return result;
+    }
+
+    private static List<PlannedGroup> planZOrderGroups(
+            Engine engine,
+            DeltaLakeFileIO fileIO,
+            String tablePath,
+            Snapshot pinned,
+            ZoneId zone,
+            List<DeltaKernelCompat.OptimizeSourceFile> activeFiles,
+            DeltaLakeMetadataDelete partitionFilter,
+            long targetFileSizeBytes,
+            boolean rowTracking,
+            List<DeltaClusteringSampler.ResolvedColumn> zorderColumns,
+            boolean mapTimestampTz,
+            boolean dryRun) throws IOException {
+        Map<Map<String, String>, List<DeltaKernelCompat.OptimizeSourceFile>> byPartition = new LinkedHashMap<>();
+        long watermark = rowTracking ? DeltaLakeDeleteConflictChecker.highWatermark(pinned) : -1L;
+
+        for (DeltaKernelCompat.OptimizeSourceFile file : activeFiles) {
+            if (partitionFilter != null && !partitionFilter.matchesPartitionStrictly(file.physicalPartitionValues())) {
+                continue;
+            }
+            if (file.hasDv() && file.dvCardinality() > 0L) {
+                long totalRows = file.numRecords().orElseThrow(() -> new DorisConnectorException(
+                        "Missing physical row count for DV-bearing Delta file: " + file.rawPath()));
+                if (file.dvCardinality() > totalRows) {
+                    throw new DorisConnectorException("Invalid Delta DV cardinality exceeding physical row count: "
+                            + file.rawPath());
+                }
+            }
+            if (rowTracking) {
+                long baseId = file.baseRowId().orElse(-1L);
+                long defaultVer = file.defaultRowCommitVersion().orElse(-1L);
+                long totalRows = file.numRecords().orElse(-1L);
+                if (baseId < 0L || defaultVer < 0L || totalRows < 0L
+                        || (totalRows > 0L && totalRows - 1L > watermark - baseId)) {
+                    throw new DorisConnectorException(
+                            "Invalid Delta row tracking metadata for OPTIMIZE source file: " + file.rawPath());
+                }
+            }
+            byPartition.computeIfAbsent(file.physicalPartitionValues(), ignored -> new ArrayList<>()).add(file);
+        }
+
+        List<PlannedGroup> result = new ArrayList<>(byPartition.size());
+        int groupSeq = 0;
+        for (var partitionEntry : byPartition.entrySet()) {
+            List<DeltaKernelCompat.OptimizeSourceFile> partitionFiles = partitionEntry.getValue();
+            if (partitionFiles.isEmpty()) {
+                continue;
+            }
+            partitionFiles.sort(Comparator.comparing(DeltaKernelCompat.OptimizeSourceFile::rawPath));
+            String groupId = "group-" + (groupSeq++);
+            Set<String> rawPaths = new LinkedHashSet<>(partitionFiles.size());
+            long totalBytes = 0L;
+            int dvFiles = 0;
+            long deletedRows = 0L;
+            long expectedSurviving = 0L;
+            boolean allCountsKnown = true;
+            for (DeltaKernelCompat.OptimizeSourceFile f : partitionFiles) {
+                rawPaths.add(f.rawPath());
+                totalBytes = Math.addExact(totalBytes, f.sizeBytes());
+                if (f.hasDv()) {
+                    dvFiles++;
+                    deletedRows = Math.addExact(deletedRows, f.dvCardinality());
+                }
+                if (f.numRecords().isPresent()) {
+                    long live = f.numRecords().getAsLong() - f.dvCardinality();
+                    if (live < 0L) {
+                        throw new DorisConnectorException("Negative live row count in " + f.rawPath());
+                    }
+                    expectedSurviving = Math.addExact(expectedSurviving, live);
+                } else {
+                    allCountsKnown = false;
+                }
+            }
+
+            ConnectorRewriteClusteringSpec clusteringSpec = dryRun
+                    ? null
+                    : DeltaClusteringSampler.buildSpec(
+                            engine,
+                            fileIO,
+                            tablePath,
+                            partitionFiles,
+                            totalBytes,
+                            targetFileSizeBytes,
+                            ConnectorRewriteClusteringSpec.Algorithm.ZORDER,
+                            zorderColumns,
+                            mapTimestampTz,
+                            zone);
+
+            ConnectorRewriteGroup spiGroup = new ConnectorRewriteGroup(
+                    rawPaths,
+                    partitionFiles.size(),
+                    totalBytes,
+                    dvFiles,
+                    groupId,
+                    rowTracking,
+                    clusteringSpec);
+            result.add(new PlannedGroup(
+                    groupId,
+                    formatPartitionDisplay(pinned, partitionEntry.getKey(), zone),
+                    partitionEntry.getKey(),
+                    "ZORDER",
+                    List.copyOf(partitionFiles),
+                    totalBytes,
+                    dvFiles,
+                    deletedRows,
+                    allCountsKnown ? expectedSurviving : -1L,
+                    null,
+                    spiGroup));
         }
         return result;
     }

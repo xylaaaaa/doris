@@ -96,4 +96,18 @@ suite("test_deltalake_optimize", "p0,external,deltalake,external_docker") {
         def distinctIds = rowTrackingRows.collect { it[1] as long }.toSet()
         assertEquals(5, distinctIds.size())
     }
+
+    // ZORDER BY validation & multi-column spatial clustering on partitioned table.
+    test {
+        sql """alter table opt_events execute optimize("zorder_by"="pt")"""
+        exception "partition column"
+    }
+    sql "insert into opt_events values (2, 'b2', 'p1'), (5, 'a0', 'p1')"
+    def zorderRes = sql("""alter table opt_events execute optimize("zorder_by"="id, v") where pt = 'p1'""")
+    assertEquals(1, zorderRes.size())
+    assertEquals(1L, zorderRes[0][1] as long)
+    assertEquals(2L, zorderRes[0][2] as long)
+    assertEquals([[1, 'a', 'p1'], [2, 'b2', 'p1'], [3, 'c', 'p1'], [4, 'd', 'p1'], [5, 'a0', 'p1'],
+                  [10, 'x', 'p2'], [20, 'y', 'p2']],
+            sql("select id, v, pt from opt_events order by id"))
 }

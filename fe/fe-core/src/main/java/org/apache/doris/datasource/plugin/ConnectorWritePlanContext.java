@@ -20,6 +20,7 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteClusteringSpec;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 
@@ -37,6 +38,7 @@ public class ConnectorWritePlanContext {
     private final boolean requiresPartitionHashWrite;
     private final boolean requiresFullSchemaWriteOrder;
     private final int beExecVersion;
+    private final ConnectorRewriteClusteringSpec rewriteClusteringSpec;
 
     /** Creates an immutable context from one connector-provider resolution. */
     public ConnectorWritePlanContext(ConnectorSession session, ConnectorMetadata metadata,
@@ -44,6 +46,18 @@ public class ConnectorWritePlanContext {
             ConnectorWriteDistribution distribution, boolean requiresParallelWrite,
             boolean requiresPartitionLocalSort, boolean requiresPartitionHashWrite,
             boolean requiresFullSchemaWriteOrder, int beExecVersion) {
+        this(session, metadata, tableHandle, provider, distribution, requiresParallelWrite,
+                requiresPartitionLocalSort, requiresPartitionHashWrite, requiresFullSchemaWriteOrder,
+                beExecVersion, null);
+    }
+
+    /** Creates an immutable context including an optional distributed rewrite clustering spec. */
+    public ConnectorWritePlanContext(ConnectorSession session, ConnectorMetadata metadata,
+            ConnectorTableHandle tableHandle, ConnectorWritePlanProvider provider,
+            ConnectorWriteDistribution distribution, boolean requiresParallelWrite,
+            boolean requiresPartitionLocalSort, boolean requiresPartitionHashWrite,
+            boolean requiresFullSchemaWriteOrder, int beExecVersion,
+            ConnectorRewriteClusteringSpec rewriteClusteringSpec) {
         this.session = session;
         this.metadata = metadata;
         this.tableHandle = tableHandle;
@@ -54,6 +68,7 @@ public class ConnectorWritePlanContext {
         this.requiresPartitionHashWrite = requiresPartitionHashWrite;
         this.requiresFullSchemaWriteOrder = requiresFullSchemaWriteOrder;
         this.beExecVersion = beExecVersion;
+        this.rewriteClusteringSpec = rewriteClusteringSpec;
     }
 
     public ConnectorSession getSession() {
@@ -94,5 +109,9 @@ public class ConnectorWritePlanContext {
 
     public int getBeExecVersion() {
         return beExecVersion;
+    }
+
+    public Optional<ConnectorRewriteClusteringSpec> getRewriteClusteringSpec() {
+        return Optional.ofNullable(rewriteClusteringSpec);
     }
 }

@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteClusteringSpec;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
@@ -34,6 +35,10 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.ArrayType;
+import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.DecimalType;
+import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
@@ -42,6 +47,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -291,5 +297,100 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertThrows(DorisConnectorException.class, tx2::commit);
         Assertions.assertFalse(Files.exists(table.resolve(conflictRel)));
         Assertions.assertEquals(2L, latest().getVersion());
+    }
+
+    @Test
+    void validatesZOrderColumnConstraintsAndPlansPerPartitionQuantileSplitsAndWriterBuckets() throws Exception {
+        StructType zorderSchema = new StructType()
+                .add("x", IntegerType.INTEGER)
+                .add("y", DoubleType.DOUBLE)
+                .add("tag", StringType.STRING)
+                .add("amount", new DecimalType(10, 2))
+                .add("unindexed", IntegerType.INTEGER)
+                .add("raw_bytes", BinaryType.BINARY)
+                .add("items", new ArrayType(IntegerType.INTEGER, true))
+                .add("pt", StringType.STRING);
+
+        setupOptimizeTable(zorderSchema, DataLayoutSpec.partitioned(List.of(new Column("pt"))),
+                Map.of("delta.dataSkippingNumIndexedCols", "4"));
+
+        long eightyMb = 80L << 20;
+        var p1f1 = addFileEntry("pt=p1/f1.parquet", eightyMb, Map.of("pt", "p1"), 100L, null, null);
+        p1f1.put("stats", "{\"numRecords\":100,"
+                + "\"minValues\":{\"x\":1,\"y\":-10.5,\"tag\":\"alpha\",\"amount\":\"1.25\"},"
+                + "\"maxValues\":{\"x\":50,\"y\":0.0,\"tag\":\"gamma\",\"amount\":\"99.50\"}}");
+        var p1f2 = addFileEntry("pt=p1/f2.parquet", eightyMb, Map.of("pt", "p1"), 100L, null, null);
+        p1f2.put("stats", "{\"numRecords\":100,"
+                + "\"minValues\":{\"x\":51,\"y\":0.5,\"tag\":\" kappa\",\"amount\":\"100.00\"},"
+                + "\"maxValues\":{\"x\":200,\"y\":42.25,\"tag\":\"omega\",\"amount\":\"500.75\"}}");
+        var p2f1 = addFileEntry("pt=p2/f3.parquet", 20L << 20, Map.of("pt", "p2"), 50L, null, null);
+        p2f1.put("stats", "{\"numRecords\":50,"
+                + "\"minValues\":{\"x\":1000,\"y\":1.0,\"tag\":\"z1\",\"amount\":\"10.00\"},"
+                + "\"maxValues\":{\"x\":2000,\"y\":2.0,\"tag\":\"z9\",\"amount\":\"20.00\"}}");
+        log(1, Map.of("add", p1f1), Map.of("add", p1f2), Map.of("add", p2f1));
+
+        var ops = newOps();
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+
+        // Reject unknown column, partition column, BINARY, ARRAY, column beyond dataSkippingNumIndexedCols, and full=true.
+        for (Map<String, String> badArgs : List.of(
+                Map.of("zorder_by", "missing_col"),
+                Map.of("zorder_by", "pt"),
+                Map.of("zorder_by", "raw_bytes"),
+                Map.of("zorder_by", "items"),
+                Map.of("zorder_by", "unindexed"),
+                Map.of("full", "true"),
+                Map.of("min_cube_size_bytes", "1048576"))) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ops.planRewrite(new TestingConnectorSession("bad-z"), handle,
+                            "optimize", badArgs, null, List.of()),
+                    badArgs.toString());
+        }
+
+        // Plan ZORDER BY (x, y, tag, amount) with target 100 MiB:
+        // - pt=p1 has 160 MiB -> M = ceil(160/100) = 2 writer buckets -> 1 writerSplitKey!
+        // - pt=p2 has 20 MiB (even 1 file!) -> included for ZORDER with M = 1 -> 0 writerSplitKeys!
+        var session = newSession("41-42");
+        List<ConnectorRewriteGroup> groups = ops.planRewrite(
+                session, handle, "optimize",
+                Map.of("zorder_by", "x, y, tag, amount", "target_file_size_bytes", Long.toString(100L << 20)),
+                null, List.of());
+        Assertions.assertEquals(2, groups.size());
+
+        ConnectorRewriteClusteringSpec p1Spec = groups.get(0).getClusteringSpec().orElseThrow();
+        Assertions.assertEquals(ConnectorRewriteClusteringSpec.Algorithm.ZORDER, p1Spec.getAlgorithm());
+        Assertions.assertEquals(4, p1Spec.getColumns().size());
+        Assertions.assertFalse(p1Spec.getColumns().get(0).getSplitPoints().isEmpty());
+        Assertions.assertEquals(1, p1Spec.getWriterSplitKeys().size());
+
+        ConnectorRewriteClusteringSpec p2Spec = groups.get(1).getClusteringSpec().orElseThrow();
+        Assertions.assertTrue(p2Spec.getWriterSplitKeys().isEmpty());
+
+        // Verify Z-order bit interleaving matches BE FunctionDeltaZorderKey ((2, 1) -> 0x00, 0x00, 0x00, 0x09).
+        Assertions.assertTrue(Arrays.equals(new byte[] {0, 0, 0, 9},
+                DeltaClusteringSampler.zorderInterleave(new int[] {2, 1})));
+
+        // Commit ZORDER transaction and verify commitInfo records zOrderBy parameter!
+        var meta = new DeltaLakeConnectorMetadata(runtime,
+                DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString())),
+                null, null, null, CatalogMetaCache.managed(0L, "deltalake", Map.of()));
+        DeltaLakeConnectorTransaction tx = (DeltaLakeConnectorTransaction) meta.beginTransaction(session);
+        Assertions.assertTrue(tx.optimizeClustered());
+        var writeSchema = DeltaLakeWriteSchema.from(tx.pinnedSnapshot());
+        var storage = runtime.writeStorage(handle.reference());
+        tx.registerOptimizeGroupExecution("group-0", "d1-d2", writeSchema, storage);
+        tx.registerOptimizeGroupExecution("group-1", "e1-e2", writeSchema, storage);
+        tx.addCommitData(serialize(data("pt=p1/" + name("d1-d2", 0), List.of("p1")).setRowCount(100)));
+        tx.addCommitData(serialize(data("pt=p1/" + name("d1-d2", 1), List.of("p1")).setRowCount(100)));
+        tx.addCommitData(serialize(data("pt=p2/" + name("e1-e2", 2), List.of("p2")).setRowCount(50)));
+        Set<String> unionSources = new LinkedHashSet<>();
+        groups.forEach(g -> unionSources.addAll(g.getDataFilePaths()));
+        tx.registerRewriteSourceFiles(unionSources);
+        tx.commit();
+
+        JsonNode commitInfo = actions(2, "commitInfo").get(0);
+        Assertions.assertEquals("OPTIMIZE", commitInfo.path("operation").asText());
+        Assertions.assertEquals("[\"x\",\"y\",\"tag\",\"amount\"]",
+                commitInfo.path("operationParameters").path("zOrderBy").asText());
     }
 }

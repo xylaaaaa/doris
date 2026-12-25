@@ -353,14 +353,16 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
         long boundTrackingCols = handle.getBoundTargetColumns().stream()
                 .filter(ConnectorColumn::isReservedPassthrough).count();
-        long expectedTrackingCols = transaction.optimizeRowTracking() ? 2L : 0L;
+        long expectedTrackingCols = (transaction.optimizeRowTracking() ? 2L : 0L)
+                + (transaction.optimizeClustered() ? 2L : 0L);
         if (boundTrackingCols != expectedTrackingCols) {
-            throw new DorisConnectorException("Delta Lake OPTIMIZE row tracking arity mismatch");
+            throw new DorisConnectorException("Delta Lake OPTIMIZE synthetic column arity mismatch");
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink()
                 .setDbName(table.getDatabase())
-                .setTbName(table.getTable());
+                .setTbName(table.getTable())
+                .setWriteMode(TDeltaLakeWriteMode.APPEND);
         DeltaLakeWriteSchema binding = configureFiles(base, sink, null);
         sink.setTargetFileSizeBytes(transaction.optimizeTargetFileSizeBytes());
         if (transaction.optimizeRowTracking()) {
