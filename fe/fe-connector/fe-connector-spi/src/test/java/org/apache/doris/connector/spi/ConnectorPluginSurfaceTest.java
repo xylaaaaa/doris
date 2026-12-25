@@ -90,7 +90,7 @@ public class ConnectorPluginSurfaceTest {
         }
         // Majors through 54 on master describe different interfaces. This branch adds
         // position routing, MERGE and checked assignment policies to the M4 surface.
-        Assertions.assertEquals("55.0", version.getProperty("api.version"));
+        Assertions.assertEquals("56.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
