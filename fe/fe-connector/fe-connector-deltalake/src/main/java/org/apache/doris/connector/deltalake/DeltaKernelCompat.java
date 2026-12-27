@@ -38,6 +38,7 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.TransactionCommitResult;
+import io.delta.kernel.clustering.ClusteringColumnInfo;
 import io.delta.kernel.commit.CatalogCommitter;
 import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.commit.CommitMetadata;
@@ -1086,7 +1087,16 @@ final class DeltaKernelCompat {
             OptionalLong baseRowId,
             OptionalLong defaultRowCommitVersion,
             String clusteringProvider,
-            Map<String, String> tags) {
+            Map<String, String> tags,
+            Optional<String> statsJson) {
+    }
+
+    static List<ClusteringColumnInfo> clusteringColumns(Snapshot snapshot) {
+        Optional<String> domainJson = snapshot.getDomainMetadata(ClusteringColumnInfo.CLUSTERING_DOMAIN_NAME);
+        if (domainJson.isEmpty()) {
+            return List.of();
+        }
+        return ClusteringColumnInfo.resolveAllFromDomainJson(snapshot.getSchema(), domainJson.get());
     }
 
     record OptimizeFileTracking(long baseRowId, long defaultRowCommitVersion) {
@@ -1148,7 +1158,8 @@ final class DeltaKernelCompat {
                     baseRowId,
                     defaultVer,
                     providers.get(add.getPath()),
-                    Collections.unmodifiableMap(new LinkedHashMap<>(tags))));
+                    Collections.unmodifiableMap(new LinkedHashMap<>(tags)),
+                    add.getStatsJson()));
         }
         return result;
     }

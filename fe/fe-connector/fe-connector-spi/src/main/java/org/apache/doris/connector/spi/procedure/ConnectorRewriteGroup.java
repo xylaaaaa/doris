@@ -19,6 +19,7 @@ package org.apache.doris.connector.spi.procedure;
 
 import java.util.Collections;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -43,6 +44,7 @@ public class ConnectorRewriteGroup {
     private final int deleteFileCount;
     private final String groupId;
     private final boolean includeSyntheticPassthrough;
+    private final ConnectorRewriteClusteringSpec clusteringSpec;
 
     /**
      * @param dataFilePaths  the RAW file paths of this group's data files (what the connector scan matches a
@@ -62,6 +64,17 @@ public class ConnectorRewriteGroup {
      */
     public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
             int deleteFileCount, String groupId, boolean includeSyntheticPassthrough) {
+        this(dataFilePaths, dataFileCount, totalSizeBytes, deleteFileCount, groupId,
+                includeSyntheticPassthrough, null);
+    }
+
+    /**
+     * Builds a rewrite group with optional per-group identity, synthetic passthrough lineage,
+     * and multi-column spatial clustering specification.
+     */
+    public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
+            int deleteFileCount, String groupId, boolean includeSyntheticPassthrough,
+            ConnectorRewriteClusteringSpec clusteringSpec) {
         this.dataFilePaths = Collections.unmodifiableSet(
                 Objects.requireNonNull(dataFilePaths, "dataFilePaths is null"));
         this.dataFileCount = dataFileCount;
@@ -69,6 +82,7 @@ public class ConnectorRewriteGroup {
         this.deleteFileCount = deleteFileCount;
         this.groupId = groupId;
         this.includeSyntheticPassthrough = includeSyntheticPassthrough;
+        this.clusteringSpec = clusteringSpec;
     }
 
     /** The raw data-file paths in this group, used to scope the per-group rewrite scan. */
@@ -99,6 +113,11 @@ public class ConnectorRewriteGroup {
     /** Whether this rewrite group projects request-scoped synthetic reserved-passthrough lineage columns. */
     public boolean isIncludeSyntheticPassthrough() {
         return includeSyntheticPassthrough;
+    }
+
+    /** Optional multi-column spatial clustering specification for this rewrite group. */
+    public Optional<ConnectorRewriteClusteringSpec> getClusteringSpec() {
+        return Optional.ofNullable(clusteringSpec);
     }
 
     @Override

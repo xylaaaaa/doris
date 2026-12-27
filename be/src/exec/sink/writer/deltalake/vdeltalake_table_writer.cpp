@@ -41,6 +41,8 @@
 #include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
 #include "exec/sink/writer/vhive_utils.h"
 #include "exprs/function/cast/cast_parameters.h"
+#include "exprs/vexpr.h"
+#include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
 #include "util/uid_util.h"
 #include "util/utf8_check.h"
@@ -264,12 +266,64 @@ std::string_view codec_name(TFileCompressType::type compression) {
         return ""; // ParquetBuildHelper rejects unsupported codecs before file creation.
     }
 }
+Status extract_writer_buckets(bool clustered_rewrite, Block& block, size_t bucket_pos,
+                              ColumnPtr* holder, const PaddedPODArray<int32_t>** buckets) {
+    if (!clustered_rewrite) {
+        return Status::OK();
+    }
+    ColumnPtr raw_bucket = block.get_by_position(bucket_pos).column;
+    if (const auto* nullable_bucket = check_and_get_column<ColumnNullable>(raw_bucket.get())) {
+        if (nullable_bucket->has_null()) {
+            return Status::InvalidArgument("Delta OPTIMIZE writer_bucket cannot be NULL");
+        }
+        *holder = nullable_bucket->get_nested_column_ptr();
+    } else {
+        *holder = std::move(raw_bucket);
+    }
+    *buckets = &assert_cast<const ColumnInt32&>(**holder).get_data();
+    block.erase_tail(bucket_pos);
+    return Status::OK();
+}
+
+Block permute_partition_block(const Block& block, const IColumn::Permutation& rows) {
+    ColumnsWithTypeAndName columns;
+    columns.reserve(block.columns());
+    for (const auto& column : block.get_columns_with_type_and_name()) {
+        columns.emplace_back(column.column->permute(rows, rows.size()), column.type, column.name);
+    }
+    return {std::move(columns)};
+}
+
+template <typename FieldsT>
+Status group_partition_rows(const Block& block, const std::vector<int32_t>& indices,
+                            const FieldsT& fields, const cctz::time_zone& tz, bool all_static,
+                            DorisMap<VDeltaLakeTableWriter::Key, IColumn::Permutation>* groups) {
+    const size_t route_rows = all_static ? 1 : block.rows();
+    VDeltaLakeTableWriter::Key routing_key;
+    routing_key.reserve(indices.size());
+    for (size_t row = 0; row < route_rows; ++row) {
+        routing_key.clear();
+        for (auto index : indices) {
+            auto value = DORIS_TRY(partition_text(block.get_by_position(index), row,
+                                                  *fields[index].field_ptr, tz));
+            routing_key.push_back(std::move(value));
+        }
+        auto group = groups->find(routing_key);
+        if (group == groups->end()) {
+            group = groups->emplace(routing_key, IColumn::Permutation {}).first;
+        }
+        group->second.push_back(row);
+    }
+    return Status::OK();
+}
+
 } // namespace
 
 struct VDeltaLakeTableWriter::Partition {
     VDeltaLakePartitionWriter data;
     std::unique_ptr<VDeltaLakePartitionWriter> cdc;
     int64_t updates = 0;
+    std::optional<int32_t> active_bucket;
 };
 
 VDeltaLakeTableWriter::VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs)
@@ -320,7 +374,16 @@ Status VDeltaLakeTableWriter::_init_rewrite_options(size_t field_count, size_t* 
                                   _sink.materialized_row_commit_version_column_name.empty())) {
         return Status::InvalidArgument("Empty Delta materialized row tracking column name");
     }
-    *expected_extra = _images ? 2 : (_rewrite_row_tracking ? 2 : 0);
+    const size_t tracking_extra = _rewrite_row_tracking ? 2 : 0;
+    _clustered_rewrite =
+            !_images && _sink.__isset.write_mode &&
+            _sink.write_mode == TDeltaLakeWriteMode::APPEND &&
+            _exprs.size() == field_count + tracking_extra + 2 &&
+            remove_nullable(_exprs[field_count + tracking_extra]->root()->data_type())
+                            ->get_primitive_type() == TYPE_INT &&
+            remove_nullable(_exprs[field_count + tracking_extra + 1]->root()->data_type())
+                            ->get_primitive_type() == TYPE_VARBINARY;
+    *expected_extra = _images ? 2 : (tracking_extra + (_clustered_rewrite ? 2 : 0));
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
         !_sink.__isset.file_type || field_count == 0 ||
         field_count + *expected_extra != _exprs.size()) {
@@ -414,13 +477,23 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     const auto& fields = _input_schema.root_field.fields;
     const auto& indices = _sink.partition_column_indices;
     // A prepared after-image has user columns followed by the optional stable ID and
-    // a one-byte update flag; distributed OPTIMIZE appends both tracking columns.
+    // a one-byte update flag; distributed OPTIMIZE appends tracking columns and, for
+    // Z-ORDER / Liquid Clustering, trailing (writer_bucket INT, space_key VARBINARY).
+    const size_t tracking_extra = _rewrite_row_tracking ? 2 : 0;
+    const size_t cluster_extra = _clustered_rewrite ? 2 : 0;
     const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name
-                                 : (_rewrite_row_tracking ? 2 : 0);
+                                 : (tracking_extra + cluster_extra);
     if (block.columns() != fields.size() + extra) {
         return Status::InvalidArgument("Delta input has {} columns, expected {}", block.columns(),
                                        fields.size() + extra);
     }
+    ColumnPtr bucket_col_holder;
+    const PaddedPODArray<int32_t>* writer_buckets = nullptr;
+    RETURN_IF_ERROR(extract_writer_buckets(_clustered_rewrite, block,
+                                           fields.size() + tracking_extra, &bucket_col_holder,
+                                           &writer_buckets));
+    const size_t remaining_extra =
+            _images ? 1 + _sink.__isset.materialized_row_id_column_name : tracking_extra;
     bool all_static = true;
     for (size_t i = 0; i < indices.size(); ++i) {
         const auto& name = _sink.partition_column_logical_names[i];
@@ -434,7 +507,7 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     }
     {
         SCOPED_TIMER(_validate_time);
-        if (extra > 0) {
+        if (remaining_extra > 0) {
             Block values = block;
             values.erase_tail(fields.size());
             RETURN_IF_ERROR(deltalake::validate_write_block(_input_schema, values));
@@ -443,40 +516,27 @@ Status VDeltaLakeTableWriter::_write(Block block) {
         }
     }
     if (indices.empty()) {
-        return _write_partition({}, block);
+        return _write_partition_bucketed({}, block, writer_buckets);
     }
     DorisMap<Key, IColumn::Permutation> groups;
-    const size_t route_rows = all_static ? 1 : block.rows();
-    Key routing_key;
-    routing_key.reserve(indices.size());
-    for (size_t row = 0; row < route_rows; ++row) {
-        routing_key.clear();
-        for (auto index : indices) {
-            auto value =
-                    DORIS_TRY(partition_text(block.get_by_position(index), row,
-                                             *fields[index].field_ptr, _state->timezone_obj()));
-            routing_key.push_back(std::move(value));
-        }
-        auto group = groups.find(routing_key);
-        if (group == groups.end()) {
-            group = groups.emplace(routing_key, IColumn::Permutation {}).first;
-        }
-        group->second.push_back(row);
-    }
+    RETURN_IF_ERROR(group_partition_rows(block, indices, fields, _state->timezone_obj(), all_static,
+                                         &groups));
     if (!_sink.materialize_partition_columns) {
         block.erase(_partition_indices);
     }
     for (const auto& [key, rows] : groups) {
         if (all_static || rows.size() == block.rows()) {
-            RETURN_IF_ERROR(_write_partition(key, block));
+            RETURN_IF_ERROR(_write_partition_bucketed(key, block, writer_buckets));
         } else {
-            ColumnsWithTypeAndName columns;
-            for (const auto& column : block.get_columns_with_type_and_name()) {
-                columns.emplace_back(column.column->permute(rows, rows.size()), column.type,
-                                     column.name);
-            }
-            Block selected(std::move(columns));
-            RETURN_IF_ERROR(_write_partition(key, selected));
+            Block selected = permute_partition_block(block, rows);
+            ColumnPtr permuted_buckets = writer_buckets != nullptr
+                                                 ? bucket_col_holder->permute(rows, rows.size())
+                                                 : nullptr;
+            const auto* selected_buckets =
+                    permuted_buckets.get() != nullptr
+                            ? &assert_cast<const ColumnInt32&>(*permuted_buckets).get_data()
+                            : nullptr;
+            RETURN_IF_ERROR(_write_partition_bucketed(key, selected, selected_buckets));
         }
     }
     return Status::OK();
@@ -517,7 +577,38 @@ std::string VDeltaLakeTableWriter::relative_path(RuntimeState* state,
                                                                 : TFileCompressType::SNAPPYBLOCK));
 }
 
-Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
+Status VDeltaLakeTableWriter::_write_partition_bucketed(const Key& key, Block& block,
+                                                        const PaddedPODArray<int32_t>* buckets) {
+    const size_t total_rows = block.rows();
+    if (buckets == nullptr || total_rows == 0) {
+        return _write_partition(key, block, std::nullopt);
+    }
+    DORIS_CHECK(buckets->size() == total_rows);
+    size_t run_start = 0;
+    while (run_start < total_rows) {
+        const int32_t cur_bucket = (*buckets)[run_start];
+        size_t run_end = run_start + 1;
+        while (run_end < total_rows && (*buckets)[run_end] == cur_bucket) {
+            ++run_end;
+        }
+        if (run_start == 0 && run_end == total_rows) {
+            return _write_partition(key, block, cur_bucket);
+        }
+        const size_t len = run_end - run_start;
+        Block slice = block.clone_empty();
+        for (size_t c = 0; c < block.columns(); ++c) {
+            auto dst = block.get_by_position(c).column->clone_empty();
+            dst->insert_range_from(*block.get_by_position(c).column, run_start, len);
+            slice.get_by_position(c).column = std::move(dst);
+        }
+        RETURN_IF_ERROR(_write_partition(key, slice, cur_bucket));
+        run_start = run_end;
+    }
+    return Status::OK();
+}
+
+Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block,
+                                               std::optional<int32_t> bucket) {
     auto it = _writers.find(key);
     if (it == _writers.end()) {
         // Each new partition retains a Parquet writer until close. Reject before opening another file.
@@ -531,7 +622,8 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
                     _writers.size(), _writers.size() + 1,
                     config::table_sink_partition_write_max_partition_nums_per_writer);
         }
-    } else if (it->second->data.should_roll(_target_size) ||
+    } else if ((bucket.has_value() && it->second->active_bucket != bucket) ||
+               it->second->data.should_roll(_target_size) ||
                (it->second->cdc && it->second->cdc->should_roll(_target_size))) {
         RETURN_IF_ERROR(_finish(key, *it->second));
         _writers.erase(it);
@@ -539,6 +631,7 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
     }
     if (it == _writers.end()) {
         auto writer = std::make_unique<Partition>();
+        writer->active_bucket = bucket;
         RETURN_IF_ERROR(writer->data.open(_state, _sink, _file_schema, _file_exprs,
                                           relative_path(_state, _sink, key)));
         if (_images && _sink.change_data_feed_enabled) {

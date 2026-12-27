@@ -1004,6 +1004,9 @@ public class BindSink implements AnalysisRuleFactory {
                     Optional.empty(), Optional.empty(), child);
         }
         if (sink.isRewrite()) {
+            targetWriteSchema = ConnectorRewriteClusteringProjector.appendTargetColumnsIfPresent(
+                    ctx.statementContext, targetWriteSchema);
+            child = ConnectorRewriteClusteringProjector.projectIfPresent(ctx.statementContext, child);
             List<NamedExpression> rewriteOutputs = selectConnectorRewriteOutputs(
                     targetWriteSchema, child.getOutput());
             if (!rewriteOutputs.equals(child.getOutput())) {

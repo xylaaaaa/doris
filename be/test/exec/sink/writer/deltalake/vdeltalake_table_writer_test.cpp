@@ -35,6 +35,7 @@
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -143,6 +144,23 @@ protected:
         if (columns == 2) {
             EXPECT_EQ(null_partition_rows, (*data)->column(1)->null_count());
         }
+    }
+
+    void check_clustered_file(const TDeltaLakeCommitData& file, int64_t first_id,
+                              int64_t second_id) {
+        auto source = arrow::io::ReadableFile::Open(physical(file).string());
+        ASSERT_TRUE(source.ok()) << source.status();
+        auto reader = ::parquet::arrow::OpenFile(*source, arrow::default_memory_pool());
+        ASSERT_TRUE(reader.ok()) << reader.status();
+        auto table_res = (*reader)->ReadTable();
+        ASSERT_TRUE(table_res.ok()) << table_res.status();
+        // Only data column k + 2 hidden row tracking columns; writer_bucket & space_key stripped!
+        ASSERT_EQ(3, (*table_res)->num_columns());
+        ASSERT_EQ(2, (*table_res)->num_rows());
+        const auto& ids_chunk =
+                static_cast<const arrow::Int64Array&>(*(*table_res)->column(1)->chunk(0));
+        EXPECT_EQ(first_id, ids_chunk.Value(0));
+        EXPECT_EQ(second_id, ids_chunk.Value(1));
     }
 
     fs::path root;
@@ -889,6 +907,61 @@ TEST_F(VDeltaLakeTableWriterTest,
     EXPECT_EQ(205, ids_chunk.Value(1));
     EXPECT_EQ(3, vers_chunk.Value(0));
     EXPECT_EQ(9, vers_chunk.Value(1));
+}
+
+TEST_F(VDeltaLakeTableWriterTest,
+       ClusteredOptimizeRollsParquetFilesOnWriterBucketTransitionAndPreservesRowTracking) {
+    auto target = sink(true, false);
+    target.deltalake_table_sink.__set_write_mode(TDeltaLakeWriteMode::APPEND);
+    target.deltalake_table_sink.__set_materialized_row_id_column_name("_row-id-col-uuid");
+    target.deltalake_table_sink.__set_materialized_row_commit_version_column_name(
+            "_row-commit-version-col-uuid");
+
+    DataTypes clustered_types = types;
+    clustered_types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+    clustered_types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+    clustered_types.push_back(std::make_shared<DataTypeInt32>());
+    clustered_types.push_back(std::make_shared<DataTypeVarbinary>());
+    auto clustered_exprs = MockSlotRef::create_mock_contexts(clustered_types);
+
+    VDeltaLakeTableWriter writer(target, clustered_exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+
+    // 4 rows in partition p1 sorted by (writer_bucket ASC, space_key ASC):
+    // rows 0..1 in bucket 0, rows 2..3 in bucket 2 -> must roll into 2 separate Parquet files!
+    auto block = input({"p1", "p1", "p1", "p1"});
+    auto row_ids = ColumnInt64::create();
+    auto row_vers = ColumnInt64::create();
+    auto buckets = ColumnInt32::create();
+    auto space_keys = ColumnVarbinary::create();
+    const std::vector<int64_t> ids {11, 12, 21, 22};
+    const std::vector<int64_t> vers {1, 1, 2, 2};
+    const std::vector<int32_t> bkts {0, 0, 2, 2};
+    const std::vector<std::string> skeys {std::string("\x00\x01", 2), std::string("\x00\x02", 2),
+                                          std::string("\x02\x01", 2), std::string("\x02\x02", 2)};
+    for (size_t i = 0; i < 4; ++i) {
+        row_ids->insert_value(ids[i]);
+        row_vers->insert_value(vers[i]);
+        buckets->insert_value(bkts[i]);
+        space_keys->insert_data(skeys[i].data(), skeys[i].size());
+    }
+    block.insert({make_nullable(std::move(row_ids)), clustered_types[2], "__DORIS_DELTA_ROW_ID__"});
+    block.insert({make_nullable(std::move(row_vers)), clustered_types[3],
+                  "__DORIS_DELTA_ROW_COMMIT_VERSION__"});
+    block.insert({std::move(buckets), clustered_types[4], "__DORIS_DELTA_WRITER_BUCKET__"});
+    block.insert({std::move(space_keys), clustered_types[5], "__DORIS_DELTA_SPACE_KEY__"});
+
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+
+    const auto files = commits();
+    ASSERT_EQ(2, files.size());
+    EXPECT_EQ(2, files[0].row_count);
+    EXPECT_EQ(2, files[1].row_count);
+    EXPECT_NE(files[0].file_path, files[1].file_path);
+
+    check_clustered_file(files[0], 11, 12);
+    check_clustered_file(files[1], 21, 22);
 }
 
 } // namespace doris

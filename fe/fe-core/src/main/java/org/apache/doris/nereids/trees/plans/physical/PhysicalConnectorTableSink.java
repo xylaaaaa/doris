@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.physical;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteClusteringSpec;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
@@ -380,6 +381,22 @@ public class PhysicalConnectorTableSink<CHILD_TYPE extends Plan> extends Physica
         // this neutral flag wins over the partition-shuffle / parallel-write arms below. Carried as a
         // sink field (no ConnectContext access, no instanceof Iceberg).
         if (isRewrite) {
+            if (targetTable instanceof PluginDrivenExternalTable) {
+                Optional<ConnectorRewriteClusteringSpec> clusteringSpec =
+                        getWritePlanContext().getRewriteClusteringSpec();
+                if (clusteringSpec.isPresent()) {
+                    ConnectorRewriteClusteringSpec spec = clusteringSpec.get();
+                    List<ExprId> bucketExprIds = routeExprIds(
+                            ImmutableList.of(spec.getWriterBucketColumnName()));
+                    PhysicalProperties required = PhysicalProperties.createHash(
+                            bucketExprIds, ShuffleType.EXECUTION_BUCKETED);
+                    Slot bucketSlot = findSinkOutputSlot(spec.getWriterBucketColumnName());
+                    Slot spaceKeySlot = findSinkOutputSlot(spec.getSpaceKeyColumnName());
+                    return required.withOrderSpec(new OrderSpec(ImmutableList.of(
+                            new OrderKey(bucketSlot, true, false),
+                            new OrderKey(spaceKeySlot, true, false))));
+                }
+            }
             return PhysicalProperties.GATHER;
         }
         if (!(targetTable instanceof PluginDrivenExternalTable)) {
@@ -541,6 +558,21 @@ public class PhysicalConnectorTableSink<CHILD_TYPE extends Plan> extends Physica
                     "Connector route column is missing from sink output: " + column));
         }
         return exprIds;
+    }
+
+    private Slot findSinkOutputSlot(String columnName) {
+        List<Slot> output = child().getOutput();
+        int offset = hasRowOperationColumn() ? 1 : 0;
+        List<Column> outputColumns = getWritePlanContext().requiresFullSchemaWriteOrder()
+                ? boundTargetSchema : cols;
+        Preconditions.checkState(outputColumns.size() + offset == output.size(),
+                "Connector sink schema must match child output for clustered rewrite");
+        for (int i = 0; i < outputColumns.size(); i++) {
+            if (outputColumns.get(i).getName().equalsIgnoreCase(columnName)) {
+                return output.get(i + offset);
+            }
+        }
+        throw new IllegalStateException("Connector clustering column is missing from sink output: " + columnName);
     }
 
     private static class WritePlanContextHolder {

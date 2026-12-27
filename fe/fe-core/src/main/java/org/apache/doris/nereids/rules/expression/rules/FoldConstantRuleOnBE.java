@@ -48,6 +48,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Ipv6StringToN
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Ipv6StringToNumOrNull;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.RewriteRangeBucket;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.RewriteZOrderKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Sleep;
@@ -256,7 +258,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         // Skip those function to avoid incorrect binary data processing during constant folding
         if (expr instanceof FromBase64 || expr instanceof Ipv6StringToNumOrNull
                 || expr instanceof Ipv6StringToNumOrDefault || expr instanceof AIFunction
-                || expr instanceof DataSketchesHllDownsample) {
+                || expr instanceof DataSketchesHllDownsample
+                || expr instanceof RewriteRangeBucket || expr instanceof RewriteZOrderKey) {
             return true;
         }
 
