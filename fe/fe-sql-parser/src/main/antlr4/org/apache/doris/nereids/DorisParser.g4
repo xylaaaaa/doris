@@ -1331,7 +1331,8 @@ describeStatement
     ;
 
 constraint
-    : PRIMARY KEY slots=identifierList
+    : CHECK LEFT_PAREN checkExpr=expression RIGHT_PAREN
+    | PRIMARY KEY slots=identifierList
     | UNIQUE slots=identifierList
     | FOREIGN KEY slots=identifierList
         REFERENCES referenceTable=multipartIdentifier
@@ -1842,7 +1843,7 @@ columnDef
     : colName=identifier type=dataType
         KEY?
         (aggType=aggTypeDef)?
-        ((GENERATED ALWAYS)? AS LEFT_PAREN generatedExpr=expression RIGHT_PAREN)?
+        ((GENERATED ALWAYS)? AS LEFT_PAREN generatedExpr=expression RIGHT_PAREN | identityClause)?
         ((NOT)? nullable=NULL)?
         (AUTO_INCREMENT (LEFT_PAREN autoIncInitValue=number RIGHT_PAREN)?)?
         (DEFAULT (nullValue=NULL | SUBTRACT? INTEGER_VALUE | SUBTRACT? DECIMAL_VALUE | PI | E | BITMAP_EMPTY | stringValue=STRING_LITERAL
@@ -1850,6 +1851,12 @@ columnDef
            | defaultFunction=identifier LEFT_PAREN RIGHT_PAREN))?
         (ON UPDATE CURRENT_TIMESTAMP (LEFT_PAREN onUpdateValuePrecision=number RIGHT_PAREN)?)?
         (COMMENT comment=STRING_LITERAL)?
+    ;
+
+identityClause
+    : GENERATED (ALWAYS | BY DEFAULT) AS IDENTITY
+        (LEFT_PAREN (START WITH initial=number (INCREMENT BY step=number)?
+            | INCREMENT BY step=number (START WITH initial=number)?) RIGHT_PAREN)?
     ;
 
 columnDefWithPath
@@ -2487,8 +2494,10 @@ nonReserved
     | HOUR_SECOND
     | HUB
     | IDENTIFIED
+    | IDENTITY
     | IGNORE
     | IMMEDIATE
+    | INCREMENT
     | INCREMENTAL
     | INTEGRATION
     | INCLUDE

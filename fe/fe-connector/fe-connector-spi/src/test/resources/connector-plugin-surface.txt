@@ -19,10 +19,12 @@ org.apache.doris.connector.spi.Connector#ownsHandle(org.apache.doris.connector.s
 org.apache.doris.connector.spi.Connector#preCreateValidation(org.apache.doris.connector.spi.ConnectorValidationContext):void
 org.apache.doris.connector.spi.Connector#schemaCacheTtlSecondOverride():java.util.OptionalLong
 org.apache.doris.connector.spi.Connector#testConnection(org.apache.doris.connector.spi.ConnectorSession):org.apache.doris.connector.spi.ConnectorTestResult
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CHECK_CONSTRAINTS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_AUTO_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CONNECTOR_PARTITION_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_FIELD_ID_ACCESS_PATH
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_GENERATED_COLUMNS
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_IDENTITY_COLUMNS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_METADATA_PRELOAD
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MODIFY_COLUMN_DEFAULT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MVCC_SNAPSHOT
@@ -318,6 +320,10 @@ org.apache.doris.connector.spi.write.ConnectorChangelogMode#getDeleteValue():byt
 org.apache.doris.connector.spi.write.ConnectorChangelogMode#getInsertValue():byte
 org.apache.doris.connector.spi.write.ConnectorChangelogMode#getOperationColumnName():java.lang.String
 org.apache.doris.connector.spi.write.ConnectorChangelogMode#getUpdateValue():byte
+org.apache.doris.connector.spi.write.ConnectorIdentityColumn#allowsExplicitInsert():boolean
+org.apache.doris.connector.spi.write.ConnectorIdentityColumn#getHighWaterMark():java.util.OptionalLong
+org.apache.doris.connector.spi.write.ConnectorIdentityColumn#getStart():long
+org.apache.doris.connector.spi.write.ConnectorIdentityColumn#getStep():long
 org.apache.doris.connector.spi.write.ConnectorRowChangeStyle#enum:CHANGELOG
 org.apache.doris.connector.spi.write.ConnectorRowChangeStyle#enum:NONE
 org.apache.doris.connector.spi.write.ConnectorRowChangeStyle#enum:POSITION_DELETE
@@ -366,8 +372,10 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#validateRowLevel
 org.apache.doris.connector.spi.write.ConnectorWriteRules#getChecks():java.util.Map
 org.apache.doris.connector.spi.write.ConnectorWriteRules#getEmptyAsNullColumns():java.util.Set
 org.apache.doris.connector.spi.write.ConnectorWriteRules#getGeneratedColumns():java.util.Map
+org.apache.doris.connector.spi.write.ConnectorWriteRules#getGeneratedIdentities():java.util.Set
+org.apache.doris.connector.spi.write.ConnectorWriteRules#getIdentities():java.util.Map
 org.apache.doris.connector.spi.write.ConnectorWriteRules#isBound():boolean
-org.apache.doris.connector.spi.write.ConnectorWriteRules#markBound():void
+org.apache.doris.connector.spi.write.ConnectorWriteRules#markBound(java.util.Set):void
 org.apache.doris.extension.spi.Plugin#close():void
 org.apache.doris.extension.spi.Plugin#initialize(org.apache.doris.extension.spi.PluginContext):void
 org.apache.doris.extension.spi.PluginContext#getProperties():java.util.Map

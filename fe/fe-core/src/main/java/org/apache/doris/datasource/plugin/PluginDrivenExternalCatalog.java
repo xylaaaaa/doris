@@ -48,6 +48,7 @@ import org.apache.doris.connector.cache.MetaCacheCleanup;
 import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
@@ -104,6 +105,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.BiConsumer;
 
 /**
  * An {@link ExternalCatalog} backed by a Connector SPI plugin.
@@ -1576,6 +1578,26 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         long updateTime = System.currentTimeMillis();
         try {
             metadata.setTableProperties(session, handle, properties);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(externalTable, updateTime);
+    }
+
+    /** A missing expression drops an existing check. An addition must scan the exact pre-commit version. */
+    public void alterCheckConstraint(TableIf table, String name, Optional<String> expression,
+            BiConsumer<Long, List<ConnectorColumn>> validator) throws UserException {
+        ExternalTable externalTable = checkExternalTable(table);
+        ConnectorSession session = buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
+        long updateTime = System.currentTimeMillis();
+        try {
+            if (expression.isPresent()) {
+                metadata.addCheckConstraint(session, handle, name, expression.get(), validator);
+            } else {
+                metadata.dropCheckConstraint(session, handle, name);
+            }
         } catch (DorisConnectorException e) {
             throw new DdlException(e.getMessage(), e);
         }

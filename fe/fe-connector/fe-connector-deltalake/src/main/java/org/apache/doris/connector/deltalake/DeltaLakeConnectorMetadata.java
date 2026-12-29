@@ -58,6 +58,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
@@ -282,6 +283,18 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     public void setTableProperties(ConnectorSession session, ConnectorTableHandle handle, Map<String, String> values) {
         DeltaLakeTableHandle table = dataTable(handle);
         alter(table, target -> DeltaLakeAlterTable.setTableProperties(target, values));
+    }
+
+    @Override
+    public void addCheckConstraint(ConnectorSession session, ConnectorTableHandle handle, String name,
+            String expression, BiConsumer<Long, List<ConnectorColumn>> validator) {
+        alter(dataTable(handle), target -> DeltaKernelCompat.alterCheck(target, name, Optional.of(expression),
+                validator));
+    }
+
+    @Override
+    public void dropCheckConstraint(ConnectorSession session, ConnectorTableHandle handle, String name) {
+        alter(dataTable(handle), target -> DeltaKernelCompat.alterCheck(target, name, Optional.empty(), null));
     }
 
     @Override

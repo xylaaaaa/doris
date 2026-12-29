@@ -333,6 +333,7 @@ public class StatementContext implements Closeable {
     // Execution-scoped connector writer schemas. These are resolved before DEFAULT/omitted-column expansion,
     // intentionally separate from the cached table schema used by DESCRIBE/SHOW CREATE, and cleared together
     // with the connector statement scope when a prepared StatementContext starts its next execution.
+    private boolean unfilteredConstraintScan;
     private final Map<Long, ConnectorWriteRules> connectorWriteRules = new HashMap<>();
     private final Map<Long, Set<String>> connectorGeneratedDefaults = new HashMap<>();
     private final Map<Long, List<Column>> connectorWriteSchemas = new HashMap<>();
@@ -915,6 +916,15 @@ public class StatementContext implements Closeable {
         return insertTargetSchema;
     }
 
+    /** A table constraint can only be installed after validating every unmasked row. */
+    public void requireUnfilteredConstraintScan() {
+        unfilteredConstraintScan = true;
+    }
+
+    public boolean isUnfilteredConstraintScan() {
+        return unfilteredConstraintScan;
+    }
+
     public void setConnectorWriteSchema(long tableId, List<Column> columns) {
         connectorWriteSchemas.put(tableId, ImmutableList.copyOf(columns));
     }
@@ -1294,6 +1304,7 @@ public class StatementContext implements Closeable {
         this.connectorStatementScope = null;
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
+        this.unfilteredConstraintScan = false;
         this.connectorWriteRules.clear();
         this.connectorGeneratedDefaults.clear();
         this.connectorWriteSchemas.clear();

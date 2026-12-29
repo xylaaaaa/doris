@@ -54,6 +54,8 @@ final class DeltaLakeConnector implements Connector {
                     ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS,
                     ConnectorCapability.SUPPORTS_MODIFY_COLUMN_DEFAULT,
                     ConnectorCapability.SUPPORTS_GENERATED_COLUMNS,
+                    ConnectorCapability.SUPPORTS_CHECK_CONSTRAINTS,
+                    ConnectorCapability.SUPPORTS_IDENTITY_COLUMNS,
                     ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE));
     private static final ExecutorService RESOURCE_CLOSER = resourceCloser();
 

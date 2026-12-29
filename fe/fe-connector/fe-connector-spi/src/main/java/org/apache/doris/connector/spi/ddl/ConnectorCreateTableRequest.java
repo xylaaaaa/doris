@@ -18,6 +18,7 @@
 package org.apache.doris.connector.spi.ddl;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -43,6 +44,7 @@ public final class ConnectorCreateTableRequest {
     private final String tableName;
     private final List<ConnectorColumn> columns;
     private final Map<String, String> generatedColumns;
+    private final Map<String, ConnectorIdentityColumn> identityColumns;
     private final ConnectorPartitionSpec partitionSpec;
     private final ConnectorBucketSpec bucketSpec;
     private final List<ConnectorSortField> sortOrder;
@@ -57,6 +59,7 @@ public final class ConnectorCreateTableRequest {
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(b.columns);
         this.generatedColumns = Collections.unmodifiableMap(new LinkedHashMap<>(b.generatedColumns));
+        this.identityColumns = Collections.unmodifiableMap(new LinkedHashMap<>(b.identityColumns));
         this.partitionSpec = b.partitionSpec;
         this.bucketSpec = b.bucketSpec;
         this.sortOrder = b.sortOrder == null
@@ -84,6 +87,10 @@ public final class ConnectorCreateTableRequest {
     /** Stored generated columns, by declared name, in the expression subset supported by the writer. */
     public Map<String, String> getGeneratedColumns() {
         return generatedColumns;
+    }
+
+    public Map<String, ConnectorIdentityColumn> getIdentityColumns() {
+        return identityColumns;
     }
 
     /** @return partition spec, or {@code null} for non-partitioned tables. */
@@ -135,6 +142,7 @@ public final class ConnectorCreateTableRequest {
         private String tableName;
         private List<ConnectorColumn> columns;
         private Map<String, String> generatedColumns = Collections.emptyMap();
+        private Map<String, ConnectorIdentityColumn> identityColumns = Collections.emptyMap();
         private ConnectorPartitionSpec partitionSpec;
         private ConnectorBucketSpec bucketSpec;
         private List<ConnectorSortField> sortOrder;
@@ -159,6 +167,11 @@ public final class ConnectorCreateTableRequest {
 
         public Builder generatedColumns(Map<String, String> generatedColumns) {
             this.generatedColumns = Objects.requireNonNull(generatedColumns, "generatedColumns");
+            return this;
+        }
+
+        public Builder identityColumns(Map<String, ConnectorIdentityColumn> identityColumns) {
+            this.identityColumns = Objects.requireNonNull(identityColumns, "identityColumns");
             return this;
         }
 

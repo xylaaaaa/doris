@@ -638,6 +638,24 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
+    void collectsLegacyAndTableChecksOnThePinnedVersion() throws Exception {
+        FieldMetadata invariant = FieldMetadata.builder().putString("delta.invariants",
+                "{\"expression\":{\"expression\":\"amount > 0\"}}").build();
+        StructType schema = SCHEMA.add("amount", IntegerType.INTEGER, true, invariant);
+        version(0, schema, Map.of("minReaderVersion", 1, "minWriterVersion", 3),
+                Map.of("delta.constraints.positive_id", "ID > 0"));
+        Request bound = bind(Map.of());
+        var provider = connector.getWritePlanProvider(bound.table());
+        var rules = provider.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertEquals(Map.of("positive_id", "ID > 0", "delta.invariants on column amount", "amount > 0"),
+                rules.getChecks());
+        Assertions.assertEquals(Set.of("P"), rules.getEmptyAsNullColumns());
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planWrite(session, bound));
+        rules.markBound(Set.of());
+        Assertions.assertDoesNotThrow(() -> provider.planWrite(session, bound));
+    }
+
+    @Test
     void generatedExpressionsRequireACompletedBindingForThisStatement() throws Exception {
         StructType schema = SCHEMA.add("extra", IntegerType.INTEGER, false,
                 FieldMetadata.builder().putString("delta.generationExpression", "ID + 1").build());
@@ -650,7 +668,7 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertEquals(Map.of("extra", "ID + 1"), rules.getGeneratedColumns());
         Assertions.assertEquals(Set.of("P"), rules.getEmptyAsNullColumns());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
-        rules.markBound();
+        rules.markBound(Set.of());
         Assertions.assertDoesNotThrow(() -> writes.planWrite(session, bound));
         var other = new TestingConnectorSession("another-statement");
         Assertions.assertFalse(writes.getWriteRules(other, bound.table(), Optional.empty()).orElseThrow().isBound());

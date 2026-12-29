@@ -455,6 +455,9 @@ public class Alter {
     }
 
     private static Column externalColumn(Column column, ColumnDefinition definition) throws DdlException {
+        if (definition.getIdentityColumn().isPresent()) {
+            throw new DdlException("ALTER TABLE cannot add or redefine an identity column");
+        }
         if (definition.getGeneratedColumnDesc().isPresent()) {
             // External ALTER has no expression payload or historical backfill contract.
             throw new DdlException("ALTER TABLE cannot add or redefine an external generated column");

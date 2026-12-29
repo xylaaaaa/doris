@@ -31,6 +31,7 @@ import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.FieldMetadata;
+import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
@@ -83,10 +84,21 @@ final class DeltaLakeDdl {
         Map<String, StructField> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, FieldMetadata> columnMetadata = new LinkedHashMap<>();
         Map<String, String> generated = new LinkedHashMap<>(request.getGeneratedColumns());
+        var identities = new LinkedHashMap<>(request.getIdentityColumns());
         for (ConnectorColumn column : request.getColumns()) {
-            StructField field = toField(column);
+            var identity = identities.remove(column.getName());
+            StructField field = identity == null ? toField(column) : DeltaLakeTypeMapping.toDeltaField(
+                    column.getName(), column.getType(), column.isNullable(), column.getComment());
             String expression = generated.remove(field.getName());
-            if (expression != null) {
+            if (identity != null) {
+                if (!(field.getDataType() instanceof LongType) || column.isAggregated()
+                        || column.getDefaultValue() != null || column.getDefaultValueSql() != null
+                        || expression != null) {
+                    throw new DorisConnectorException("Delta identityColumns require a BIGINT without another "
+                            + "default or generation clause: " + field.getName());
+                }
+                columnMetadata.put(field.getName(), DeltaLakeIdentity.create(field.getName(), identity));
+            } else if (expression != null) {
                 if (expression.isBlank() || column.getDefaultValue() != null || column.getDefaultValueSql() != null
                         || field.getDataType().isNested() || field.getDataType() instanceof VariantType) {
                     throw new DorisConnectorException("Invalid generated Delta Lake column " + field.getName());
@@ -103,6 +115,9 @@ final class DeltaLakeDdl {
                 throw new DorisConnectorException("Duplicate Delta Lake column: " + field.getName());
             }
             fields.add(field);
+        }
+        if (!identities.isEmpty()) {
+            throw new DorisConnectorException("Unknown Delta identityColumns: " + identities.keySet());
         }
         if (!generated.isEmpty()) {
             throw new DorisConnectorException("Unknown generated Delta Lake columns: " + generated.keySet());
@@ -169,6 +184,7 @@ final class DeltaLakeDdl {
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
+                    || DeltaKernelCompat.PROTECTION_BOUNDARY.equalsIgnoreCase(key)
                     || key.startsWith("delta.incommittimestampenablement")
                     || key.startsWith("delta.rowtracking.materialized") || key.startsWith("io.unitycatalog.")
                     || key.startsWith("__internal.")) {

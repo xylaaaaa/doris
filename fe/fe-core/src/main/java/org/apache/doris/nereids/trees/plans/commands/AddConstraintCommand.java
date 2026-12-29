@@ -33,6 +33,7 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -57,6 +58,7 @@ public class AddConstraintCommand extends Command implements ForwardWithSync {
 
     private final String name;
     private final Constraint constraint;
+    private final ConnectorCheckConstraint check;
 
     /**
      * constructor
@@ -64,11 +66,30 @@ public class AddConstraintCommand extends Command implements ForwardWithSync {
     public AddConstraintCommand(String name, Constraint constraint) {
         super(PlanType.ADD_CONSTRAINT_COMMAND);
         this.constraint = constraint;
+        this.check = null;
+        this.name = name;
+    }
+
+    public AddConstraintCommand(String name, List<String> target, Expression expression, String sql) {
+        super(PlanType.ADD_CONSTRAINT_COMMAND);
+        this.constraint = null;
+        this.check = new ConnectorCheckConstraint(target, expression, sql);
         this.name = name;
     }
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        if (check != null) {
+            TableIf target = check.resolve(ctx);
+            TableNameInfo table = TableNameInfoUtils.fromCatalogDb(
+                    target.getDatabase().getCatalog(), target.getDatabase(), target);
+            checkAlterPriv(ctx, table);
+            if (Env.getCurrentEnv().getConstraintManager().getConstraint(table, name) != null) {
+                throw new AnalysisException("Constraint already exists: " + name);
+            }
+            check.add(ctx, executor, target, table, name);
+            return;
+        }
         Pair<ImmutableList<String>, TableIf> columnsAndTable = extractColumnsAndTable(ctx, constraint.toProject());
         TableIf table = columnsAndTable.second;
         TableNameInfo tableNameInfo = TableNameInfoUtils.fromCatalogDb(

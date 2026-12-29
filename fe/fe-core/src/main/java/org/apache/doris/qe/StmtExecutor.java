@@ -2391,19 +2391,7 @@ public class StmtExecutor {
                 throw new InternalQueryExecutionException(
                         e.getMessage() + Util.getRootCauseMessage(e), e);
             }
-            RowBatch batch;
-            while (true) {
-                batch = coord.getNext();
-                Preconditions.checkNotNull(batch, "Batch is Null.");
-                if (batch.isEos()) {
-                    break;
-                }
-                if (batch.getBatch() == null) {
-                    continue;
-                }
-                context.updateReturnRows(batch.getBatch().getRows().size());
-                resultRows.addAll(convertResultBatchToResultRows(batch.getBatch()));
-            }
+            collectInternalRows(coord, resultRows);
             LOG.info("Result rows for query {} is {}", DebugUtil.printId(queryId), resultRows.size());
             return resultRows;
         } catch (Exception e) {
@@ -2425,6 +2413,19 @@ public class StmtExecutor {
             QeProcessorImpl.INSTANCE.unregisterQuery(context.queryId());
             updateProfile(true);
         }
+    }
+
+    void collectInternalRows(Coordinator coordinator, List<ResultRow> rows) throws Exception {
+        RowBatch batch;
+        do {
+            batch = Preconditions.checkNotNull(coordinator.getNext(), "Batch is Null.");
+            // LIMIT can mark a nonempty batch as EOS. In particular, a CHECK validation
+            // with LIMIT 1 must collect its one violating row before stopping.
+            if (batch.getBatch() != null) {
+                context.updateReturnRows(batch.getBatch().getRows().size());
+                rows.addAll(convertResultBatchToResultRows(batch.getBatch()));
+            }
+        } while (!batch.isEos());
     }
 
     private List<ResultRow> convertResultBatchToResultRows(TResultBatch batch) {

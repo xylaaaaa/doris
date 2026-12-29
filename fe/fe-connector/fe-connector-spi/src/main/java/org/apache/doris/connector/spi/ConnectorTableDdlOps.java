@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 /**
  * Table-level DDL: create, drop, rename, truncate, set properties.
@@ -101,6 +102,20 @@ public interface ConnectorTableDdlOps {
             ConnectorTableHandle handle, Map<String, String> properties) {
         throw new DorisConnectorException(
                 "SET TABLE PROPERTIES not supported");
+    }
+
+    /**
+     * Add a row check only after validating all rows at the exact version used for the commit. The
+     * validator throws on any violation or failed scan and must be rerun on a conflict retry.
+     */
+    default void addCheckConstraint(ConnectorSession session, ConnectorTableHandle handle, String name,
+            String expression, BiConsumer<Long, List<ConnectorColumn>> validator) {
+        throw new DorisConnectorException("ADD CONSTRAINT CHECK not supported");
+    }
+
+    /** Drop a connector-enforced check. Engine advisory keys use a separate metadata store. */
+    default void dropCheckConstraint(ConnectorSession session, ConnectorTableHandle handle, String name) {
+        throw new DorisConnectorException("DROP CONSTRAINT CHECK not supported");
     }
 
     /**

@@ -502,7 +502,7 @@ public class InsertUtils {
     }
 
     // DEFAULT placeholders become ordinary NULL expressions during VALUES normalization. Preserve
-    // the distinction from an explicit SQL NULL for connector-generated columns.
+    // the distinction from an explicit SQL NULL for connector-generated and identity columns.
     static void recordGeneratedDefaults(StatementContext statement, long tableId, List<String> names,
             List<Column> schema, List<List<NamedExpression>> rows) {
         var rules = statement.getConnectorWriteRules(tableId);
@@ -510,6 +510,7 @@ public class InsertUtils {
             return;
         }
         Set<String> generated = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        generated.addAll(rules.get().getIdentities().keySet());
         generated.addAll(rules.get().getGeneratedColumns().keySet());
         List<String> targets = CollectionUtils.isEmpty(names)
                 ? schema.stream().map(Column::getName).collect(Collectors.toList()) : names;

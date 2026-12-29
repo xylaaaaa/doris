@@ -18,7 +18,10 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
+import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
@@ -41,11 +44,15 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
+import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -54,8 +61,12 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.LargeIntType;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -95,11 +106,24 @@ public final class ConnectorWriteRuleBinder {
             }
             child = new LogicalProject<>(normalized, child);
         }
+        Set<String> generated = new LinkedHashSet<>();
+        for (var entry : rules.getIdentities().entrySet()) {
+            String name = entry.getKey();
+            if (!supplied.contains(name)) {
+                generated.add(name);
+            } else if (!entry.getValue().allowsExplicitInsert()) {
+                throw new AnalysisException("Cannot explicitly insert into GENERATED ALWAYS identity column " + name);
+            }
+        }
+        if (!generated.isEmpty()) {
+            child = assignIdentities(rules, child, positions, generated, rowChange);
+        }
         List<Slot> input = child.getOutput();
         List<NamedExpression> output = new ArrayList<>(input);
         Set<Expression> assertions = new LinkedHashSet<>();
         Map<String, Slot> ordinary = slots(input, positions);
         rules.getGeneratedColumns().keySet().forEach(ordinary::remove);
+        rules.getIdentities().keySet().forEach(ordinary::remove);
         for (var entry : rules.getGeneratedColumns().entrySet()) {
             String name = entry.getKey();
             Integer index = positions.get(name);
@@ -148,8 +172,44 @@ public final class ConnectorWriteRuleBinder {
             }
             result = new LogicalFilter<>(checks, result);
         }
-        rules.markBound();
+        rules.markBound(generated);
         return result;
+    }
+
+    private static Plan assignIdentities(ConnectorWriteRules rules, Plan child, Map<String, Integer> positions,
+            Set<String> generated, boolean rowChange) {
+        List<Slot> input = child.getOutput();
+        // No partition keys means one global ordinal. For MERGE only the INSERT partition consumes
+        // sequence numbers. UPDATE and DELETE keep their original identity, including on a COW rewrite.
+        List<Expression> partition = rowChange ? List.of(input.get(0)) : List.of();
+        Alias ordinal = new Alias(new WindowExpression(new RowNumber(), partition, List.of()),
+                "__connector_identity_ordinal");
+        Plan numbered = new LogicalWindow<>(List.of(ordinal), child);
+        List<NamedExpression> values = new ArrayList<>(input);
+        for (String name : generated) {
+            int index = positions.get(name);
+            ConnectorIdentityColumn identity = rules.getIdentities().get(name);
+            Expression sequence = sequence(identity, ordinal.toSlot());
+            if (rowChange) {
+                sequence = new If(new EqualTo(input.get(0), new TinyIntLiteral(MergeOperation.INSERT_OPERATION_NUMBER)),
+                        sequence, input.get(index));
+            }
+            values.set(index, new Alias(sequence, name));
+        }
+        return new LogicalProject<>(values, numbered);
+    }
+
+    // Use a wide intermediate even for a negative start or step. Both the final cast and the
+    // connector's independent committed-range calculation reject a result outside signed BIGINT.
+    static Expression sequence(ConnectorIdentityColumn identity, Slot ordinal) {
+        BigInteger step = BigInteger.valueOf(identity.getStep());
+        BigInteger first = identity.getHighWaterMark().isPresent()
+                ? BigInteger.valueOf(identity.getHighWaterMark().getAsLong()).add(step)
+                : BigInteger.valueOf(identity.getStart());
+        Expression zeroBased = new Subtract(new Cast(ordinal, LargeIntType.INSTANCE),
+                new LargeIntLiteral(BigInteger.ONE));
+        Expression value = new Add(new LargeIntLiteral(first), new Multiply(zeroBased, new LargeIntLiteral(step)));
+        return new Cast(value, BigIntType.INSTANCE, true, true);
     }
 
     private static Expression emptyAsNull(Expression value) {
@@ -180,6 +240,18 @@ public final class ConnectorWriteRuleBinder {
                 throw new AnalysisException("Cannot reference another generated column: " + ref.getName());
             }
         });
+    }
+
+    /** Validate the writer-side predicate even when the current snapshot contains no rows. */
+    public static void validateCheck(String sql, List<ConnectorColumn> columns, CascadesContext context) {
+        Map<String, Slot> slots = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Column column : ConnectorColumnConverter.convertColumns(columns)) {
+            slots.put(column.getName(), new SlotReference(column.getName(),
+                    DataType.fromCatalogType(column.getType()), column.isAllowNull()));
+        }
+        if (!bind(sql, slots, null, context).getDataType().isBooleanType()) {
+            throw new AnalysisException("CHECK requires a boolean expression");
+        }
     }
 
     static Expression bind(String sql, Map<String, Slot> slots, Plan input, CascadesContext context) {
