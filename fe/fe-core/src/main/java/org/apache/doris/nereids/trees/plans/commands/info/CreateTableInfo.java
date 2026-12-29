@@ -1183,6 +1183,13 @@ public class CreateTableInfo {
     }
 
     private void generatedColumnCommonCheck() {
+        if (columns.stream().anyMatch(c -> c.getIdentityColumn().isPresent())) {
+            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
+            if (!(catalog instanceof PluginDrivenExternalCatalog plugin)
+                    || !plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_IDENTITY_COLUMNS)) {
+                throw new AnalysisException("IDENTITY is not supported by catalog " + ctlName);
+            }
+        }
         if (!targetIsInternalCatalog && columns.stream().anyMatch(c -> c.getGeneratedColumnDesc().isPresent())) {
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
             if (!(catalog instanceof PluginDrivenExternalCatalog plugin)
@@ -1320,7 +1327,7 @@ public class CreateTableInfo {
         expr.foreach(e -> {
             if (e instanceof Slot && nameToColumnDefinition.containsKey(((Slot) e).getName())) {
                 ColumnDefinition columnDefinition = nameToColumnDefinition.get(((Slot) e).getName());
-                if (columnDefinition.getAutoIncInitValue() != -1) {
+                if (columnDefinition.getAutoIncInitValue() != -1 || columnDefinition.getIdentityColumn().isPresent()) {
                     throw new AnalysisException(
                             "Generated column '" + column.getName()
                                     + "' cannot refer to auto-increment column.");

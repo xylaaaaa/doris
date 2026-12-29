@@ -322,7 +322,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot base = pinnedSnapshot(session, table, runtime, cache);
         DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
-        DeltaLakeWriteRules.requireBound(session, table, base);
+        Set<String> generated = DeltaLakeWriteRules.requireBound(session, table, base);
         boolean overwrite = isOverwrite(handle);
         if (overwrite) {
             DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
@@ -345,7 +345,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = configureFiles(base, sink);
+        DeltaLakeWriteSchema binding = configureFiles(base, sink, generated);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -384,7 +384,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 .setDbName(table.getDatabase())
                 .setTbName(table.getTable())
                 .setWriteMode(TDeltaLakeWriteMode.APPEND);
-        DeltaLakeWriteSchema binding = configureFiles(base, sink);
+        DeltaLakeWriteSchema binding = configureFiles(base, sink, Set.of());
         sink.setTargetFileSizeBytes(transaction.optimizeTargetFileSizeBytes());
         if (transaction.optimizeRowTracking()) {
             DeltaKernelCompat.configureRowTracking(base, sink);
@@ -404,8 +404,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
-    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink, Set<String> generated) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base, generated);
         binding.configure(sink);
         sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
                 .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
@@ -445,9 +445,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaKernelCompat.validateRowChange(base, runtime.properties.getCatalogType(), operation);
         verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
-        if (operation != WriteOperation.DELETE && handle.isWritesDataFiles()) {
-            DeltaLakeWriteRules.requireBound(session, table, base);
-        }
+        Set<String> generated = operation != WriteOperation.DELETE && handle.isWritesDataFiles()
+                ? DeltaLakeWriteRules.requireBound(session, table, base) : Set.of();
         var targets = scan.candidates(handle.isWritesDataFiles());
         boolean vectors = DeltaKernelCompat.writesDeletionVectors(base);
         boolean images = operation != WriteOperation.DELETE;
@@ -471,7 +470,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                     }
                 }
             }
-            rewrite = configureFiles(base, sink);
+            rewrite = configureFiles(base, sink, generated);
             // Leave the append schema unset so an append writer rejects the row locator.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();

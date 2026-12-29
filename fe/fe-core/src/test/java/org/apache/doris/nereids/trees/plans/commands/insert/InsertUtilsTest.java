@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
@@ -62,6 +63,7 @@ import org.mockito.Mockito;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -73,9 +75,21 @@ public class InsertUtilsTest {
     private static final NereidsParser PARSER = new NereidsParser();
 
     @Test
+    void preservesDefaultIdentityIntentAcrossValuesNormalization() {
+        StatementContext statement = new StatementContext(0);
+        statement.setConnectorWriteRules(1L, new ConnectorWriteRules(Map.of(), Map.of(), Set.of(),
+                Map.of("id", new ConnectorIdentityColumn(1, 1, false, OptionalLong.empty()))));
+        verifyGeneratedDefaults(statement);
+    }
+
+    @Test
     void preservesGeneratedDefaultsAcrossValuesNormalization() {
         StatementContext statement = new StatementContext(0);
         statement.setConnectorWriteRules(1L, new ConnectorWriteRules(Map.of("id", "x * 2"), Map.of()));
+        verifyGeneratedDefaults(statement);
+    }
+
+    private static void verifyGeneratedDefaults(StatementContext statement) {
         List<NamedExpression> omitted = List.of(new DefaultValueSlot());
         List<NamedExpression> explicit = List.of(new UnboundAlias(new NullLiteral()));
         InsertUtils.recordGeneratedDefaults(statement, 1L, List.of("ID"), List.of(), List.of(omitted));

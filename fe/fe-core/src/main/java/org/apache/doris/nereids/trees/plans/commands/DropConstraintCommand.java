@@ -24,6 +24,8 @@ import org.apache.doris.catalog.constraint.Constraint;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.connector.spi.ConnectorCapability;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -44,6 +46,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -67,8 +70,9 @@ public class DropConstraintCommand extends Command implements ForwardWithSync {
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         TableNameInfo tableNameInfo;
+        TableIf table = null;
         try {
-            TableIf table = extractTable(ctx, plan);
+            table = extractTable(ctx, plan);
             tableNameInfo = TableNameInfoUtils.fromCatalogDb(
                     table.getDatabase().getCatalog(), table.getDatabase(), table);
         } catch (Exception e) {
@@ -83,6 +87,11 @@ public class DropConstraintCommand extends Command implements ForwardWithSync {
         checkAlterPriv(ctx, tableNameInfo);
         Constraint constraint = Env.getCurrentEnv().getConstraintManager().getConstraint(tableNameInfo, name);
         if (constraint == null) {
+            if (table != null && table.getDatabase().getCatalog() instanceof PluginDrivenExternalCatalog catalog
+                    && catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_CHECK_CONSTRAINTS)) {
+                catalog.alterCheckConstraint(table, name, Optional.empty(), null);
+                return;
+            }
             throw new AnalysisException(
                     String.format("Unknown constraint %s on table %s.", name, tableNameInfo));
         }

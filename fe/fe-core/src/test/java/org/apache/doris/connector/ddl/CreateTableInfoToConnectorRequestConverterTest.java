@@ -196,6 +196,8 @@ public class CreateTableInfoToConnectorRequestConverterTest {
         // auto-inc flag survives the ColumnDefinition -> ConnectorColumn boundary (without it, the
         // connector's auto-inc rejection would be dead code). MUTATION: reverting the converter to
         // the 6-arg ctor (dropping `d.getAutoIncInitValue() != -1`) makes this red.
+        Assertions.assertEquals(1L, req.getIdentityColumns().get("id").getStart());
+        Assertions.assertTrue(req.getIdentityColumns().get("id").allowsExplicitInsert());
         Assertions.assertTrue(req.getColumns().get(0).isAutoInc(),
                 "autoIncInitValue != -1 must propagate to ConnectorColumn.isAutoInc");
     }

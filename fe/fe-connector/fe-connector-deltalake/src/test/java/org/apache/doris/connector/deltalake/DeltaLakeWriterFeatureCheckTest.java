@@ -47,7 +47,7 @@ class DeltaLakeWriterFeatureCheckTest {
                 "v2Checkpoint", "deletionVectors", "changeDataFeed", "vacuumProtocolCheck", "appendOnly",
                 "rowTracking", "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
                 "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
-                "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns");
+                "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns", "checkpointProtection");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DeltaKernelCompat.checkWriterFeatures(protocol(writerFeatures), metadata, DeltaLakeCatalogType.FILESYSTEM);
         // Older protocols implicitly support features such as generated columns without actually using them.
@@ -69,8 +69,7 @@ class DeltaLakeWriterFeatureCheckTest {
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
         Set<String> unsupported = Set.of("icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
-                "futureWriterFeature");
+                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(protocol(unsupported), metadata, DeltaLakeCatalogType.UC));
@@ -87,24 +86,23 @@ class DeltaLakeWriterFeatureCheckTest {
     }
 
     @Test
-    void rejectsLegacyInvariantMetadataIncludingInsideCollections() {
+    void acceptsLegacyInvariantsOnlyOnSupportedFields() {
         FieldMetadata invariant = FieldMetadata.builder().putString("delta.invariants",
                 "{\"expression\":{\"expression\":\"id > 0\"}}").build();
         StructType field = new StructType().add("id", IntegerType.INTEGER, true, invariant);
         StructType nested = new StructType().add("items",
                 new ArrayType(new MapType(StringType.STRING, field, true), true));
-        for (StructType schema : List.of(field, nested)) {
-            for (Protocol protocol : List.of(new Protocol(1, 2), protocol(Set.of("invariants")))) {
-                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                        () -> DeltaKernelCompat.checkWriterFeatures(protocol, metadata(schema, Map.of()),
-                                DeltaLakeCatalogType.FILESYSTEM));
-                Assertions.assertTrue(error.getMessage().contains("delta.invariants on column id"));
-            }
+        for (Protocol protocol : List.of(new Protocol(1, 2), protocol(Set.of("invariants")))) {
+            DeltaKernelCompat.checkWriterFeatures(protocol, metadata(field, Map.of()), DeltaLakeCatalogType.FILESYSTEM);
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaKernelCompat.checkWriterFeatures(protocol, metadata(nested, Map.of()),
+                            DeltaLakeCatalogType.FILESYSTEM));
+            Assertions.assertTrue(error.getMessage().contains("delta.invariants on column id"));
         }
     }
 
     @Test
-    void rejectsConstraintsAndIdentityMetadataOnLegacyTables() {
+    void validatesLegacyAndExplicitColumnFeatureRequirements() {
         FieldMetadata generated = FieldMetadata.builder().putString("delta.generationExpression", "id + 1").build();
         FieldMetadata identity = FieldMetadata.builder().putLong("delta.identity.start", 1)
                 .putLong("delta.identity.step", 1).putBoolean("delta.identity.allowExplicitInsert", false).build();
@@ -114,7 +112,11 @@ class DeltaLakeWriterFeatureCheckTest {
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(new Protocol(2, 6), metadata,
                         DeltaLakeCatalogType.FILESYSTEM));
-        Assertions.assertTrue(error.getMessage().contains("checkConstraints"));
+        DeltaKernelCompat.checkWriterFeatures(new Protocol(1, 3),
+                metadata(NOT_NULL, Map.of("delta.constraints.positive", "id > 0")), DeltaLakeCatalogType.FILESYSTEM);
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                protocol(Set.of("invariants")), metadata(NOT_NULL, Map.of("delta.constraints.positive", "id > 0")),
+                DeltaLakeCatalogType.FILESYSTEM));
         StructType onlyGenerated = NOT_NULL.add("incremented", IntegerType.INTEGER, generated);
         DeltaKernelCompat.checkWriterFeatures(new Protocol(1, 4), metadata(onlyGenerated, Map.of()),
                 DeltaLakeCatalogType.FILESYSTEM);

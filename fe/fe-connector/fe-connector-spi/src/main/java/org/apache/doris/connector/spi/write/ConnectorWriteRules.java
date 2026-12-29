@@ -34,7 +34,8 @@ public final class ConnectorWriteRules {
     private final Map<String, String> generatedColumns;
     private final Map<String, String> checks;
     private final Set<String> emptyAsNullColumns;
-    private volatile boolean bound;
+    private final Map<String, ConnectorIdentityColumn> identities;
+    private volatile Set<String> generatedIdentities;
 
     public ConnectorWriteRules(Map<String, String> generatedColumns, Map<String, String> checks) {
         this(generatedColumns, checks, Set.of());
@@ -42,6 +43,12 @@ public final class ConnectorWriteRules {
 
     public ConnectorWriteRules(Map<String, String> generatedColumns, Map<String, String> checks,
             Set<String> emptyAsNullColumns) {
+        this(generatedColumns, checks, emptyAsNullColumns, Map.of());
+    }
+
+    public ConnectorWriteRules(Map<String, String> generatedColumns, Map<String, String> checks,
+            Set<String> emptyAsNullColumns, Map<String, ConnectorIdentityColumn> identities) {
+        this.identities = Map.copyOf(identities);
         this.emptyAsNullColumns = Set.copyOf(emptyAsNullColumns);
         this.generatedColumns = Collections.unmodifiableMap(new LinkedHashMap<>(generatedColumns));
         this.checks = Collections.unmodifiableMap(new LinkedHashMap<>(checks));
@@ -60,12 +67,28 @@ public final class ConnectorWriteRules {
         return checks;
     }
 
+    public Map<String, ConnectorIdentityColumn> getIdentities() {
+        return identities;
+    }
+
     /** Called by the engine only after constructing all required projections and assertions. */
-    public void markBound() {
-        bound = true;
+    public void markBound(Set<String> generated) {
+        for (var entry : identities.entrySet()) {
+            if (!entry.getValue().allowsExplicitInsert() && !generated.contains(entry.getKey())) {
+                throw new IllegalArgumentException("Missing generated identity column " + entry.getKey());
+            }
+        }
+        generatedIdentities = Set.copyOf(generated);
+    }
+
+    public Set<String> getGeneratedIdentities() {
+        if (!isBound()) {
+            throw new IllegalStateException("Connector write rules have not been bound");
+        }
+        return generatedIdentities;
     }
 
     public boolean isBound() {
-        return bound;
+        return generatedIdentities != null;
     }
 }

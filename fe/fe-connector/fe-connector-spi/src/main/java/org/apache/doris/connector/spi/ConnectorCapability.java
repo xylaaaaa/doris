@@ -334,5 +334,9 @@ public enum ConnectorCapability {
     /** Table-scoped opt-in for setting or clearing a top-level column default with MODIFY COLUMN. */
     SUPPORTS_MODIFY_COLUMN_DEFAULT,
     /** Catalog-wide opt-in to creating stored generated columns and enforcing them in the writer. */
-    SUPPORTS_GENERATED_COLUMNS
+    SUPPORTS_GENERATED_COLUMNS,
+    /** Catalog-wide opt-in to enforced check constraints on versioned external tables. */
+    SUPPORTS_CHECK_CONSTRAINTS,
+    /** Catalog-wide opt-in to BIGINT identity definitions and atomic watermark management. */
+    SUPPORTS_IDENTITY_COLUMNS
 }

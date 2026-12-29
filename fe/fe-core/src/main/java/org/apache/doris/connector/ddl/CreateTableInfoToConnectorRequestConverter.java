@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionField;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 import org.apache.doris.connector.spi.ddl.ConnectorSortField;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -46,6 +47,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -77,6 +79,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
                 .tableName(info.getTableName())
                 .columns(convertColumns(info.getColumnDefinitions()))
                 .generatedColumns(generatedColumns(info.getColumnDefinitions()))
+                .identityColumns(identityColumns(info.getColumnDefinitions()))
                 .partitionSpec(convertPartition(info.getPartitionTableInfo()))
                 .bucketSpec(convertBucket(info.getDistribution()))
                 .sortOrder(convertSortOrder(info.getSortOrderFields()))
@@ -87,6 +90,21 @@ public final class CreateTableInfoToConnectorRequestConverter {
     }
 
     // -------- columns --------
+
+    private static Map<String, ConnectorIdentityColumn> identityColumns(List<ColumnDefinition> defs) {
+        Map<String, ConnectorIdentityColumn> result = new LinkedHashMap<>();
+        if (defs != null) {
+            for (ColumnDefinition def : defs) {
+                if (def.getAutoIncInitValue() != -1) {
+                    result.put(def.getName(), new ConnectorIdentityColumn(def.getAutoIncInitValue(), 1,
+                            true, OptionalLong.empty()));
+                } else {
+                    def.getIdentityColumn().ifPresent(identity -> result.put(def.getName(), identity));
+                }
+            }
+        }
+        return result;
+    }
 
     private static Map<String, String> generatedColumns(List<ColumnDefinition> defs) {
         if (defs == null || defs.stream().noneMatch(d -> d.getGeneratedColumnDesc().isPresent())) {

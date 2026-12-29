@@ -27,6 +27,7 @@ import org.apache.doris.common.CaseSensibility;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.util.SqlUtils;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.types.ArrayType;
@@ -52,6 +53,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -74,6 +76,7 @@ public class ColumnDefinition {
     private final boolean isVisible;
     private boolean aggTypeImplicit = false;
     private long autoIncInitValue = -1;
+    private Optional<ConnectorIdentityColumn> identityColumn = Optional.empty();
     private int clusterKeyId = -1;
     private Optional<GeneratedColumnDesc> generatedColumnDesc = Optional.empty();
     private Set<String> generatedColumnsThatReferToThis = new HashSet<>();
@@ -290,6 +293,10 @@ public class ColumnDefinition {
             }
         }
 
+        identityColumn.ifPresent(identity -> sb.append(" GENERATED ")
+                .append(identity.allowsExplicitInsert() ? "BY DEFAULT" : "ALWAYS")
+                .append(" AS IDENTITY (START WITH ").append(identity.getStart())
+                .append(" INCREMENT BY ").append(identity.getStep()).append(")"));
         if (autoIncInitValue != -1) {
             sb.append("AUTO_INCREMENT ");
             sb.append("(");
@@ -640,6 +647,9 @@ public class ColumnDefinition {
         if (type.isTimeType()) {
             throw new AnalysisException("Time type is not supported for olap table");
         }
+        if (isOlap && identityColumn.isPresent()) {
+            throw new AnalysisException("GENERATED AS IDENTITY requires a supporting external catalog");
+        }
         validateGeneratedColumnInfo();
     }
 
@@ -823,6 +833,22 @@ public class ColumnDefinition {
 
     public void setGeneratedColumnDesc(GeneratedColumnDesc generatedColumnDesc) {
         this.generatedColumnDesc = Optional.of(generatedColumnDesc);
+    }
+
+    /** Keep the SQL identity definition independent of the OLAP AUTO_INCREMENT sentinel. */
+    public void setIdentityColumn(long start, long step, boolean allowExplicit) {
+        if (step == 0) {
+            throw new AnalysisException("IDENTITY increment cannot be zero");
+        }
+        if (!type.isBigIntType() || autoIncInitValue != -1 || defaultValue.isPresent()
+                || onUpdateDefaultValue.isPresent() || generatedColumnDesc.isPresent()) {
+            throw new AnalysisException("IDENTITY requires a BIGINT without another default or generation clause");
+        }
+        identityColumn = Optional.of(new ConnectorIdentityColumn(start, step, allowExplicit, OptionalLong.empty()));
+    }
+
+    public Optional<ConnectorIdentityColumn> getIdentityColumn() {
+        return identityColumn;
     }
 
     public long getAutoIncInitValue() {

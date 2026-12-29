@@ -491,6 +491,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
         DeltaLakeUnityCatalog catalog = managed() ? (DeltaLakeUnityCatalog) runtime.resolver : null;
         String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        boolean allocated = schema != null && !schema.generatedIdentities().isEmpty();
         Set<URI> newFiles = new HashSet<>();
         if (overwrite != null) {
             files.values().forEach(file -> newFiles.add(new Path(file.getFilePath()).toUri()));
@@ -552,7 +553,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
                     throw error;
                 }
                 Exception failure = (Exception) problem;
-                if ((removals != null || catalog != null) && attempts.uncertainVersions.isEmpty()
+                if ((removals != null || catalog != null || allocated) && attempts.uncertainVersions.isEmpty()
                         && !hasCause(failure, CommitStateUnknownException.class)
                         && failure instanceof MaxCommitRetryLimitReachedException limit
                         && DeltaKernelCompat.versionConflict(limit)) {
@@ -662,7 +663,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         }
         if (latest.getVersion() <= attempt.getVersion()
                 || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
-            throw new DorisConnectorException("Concurrent table change during " + operationName());
+            throw new DorisConnectorException("Concurrent table change during " + operationName()
+                    + ". Retry the statement against the latest version");
         }
         if (removals instanceof DeltaKernelCompat.OverwriteFiles replaced) {
             replaced.checkInterveningCommits(storage.engine(),

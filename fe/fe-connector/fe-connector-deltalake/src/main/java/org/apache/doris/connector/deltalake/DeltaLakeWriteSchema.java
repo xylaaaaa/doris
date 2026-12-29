@@ -61,6 +61,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -97,15 +98,30 @@ final class DeltaLakeWriteSchema {
     private final boolean collect;
     private final int prefixLength;
     private final Map<String, Leaf> indexed;
+    private final Set<String> generatedIdentities;
 
     static DeltaLakeWriteSchema from(Snapshot snapshot) {
+        return from(snapshot, Set.of());
+    }
+
+    static DeltaLakeWriteSchema from(Snapshot snapshot, Set<String> generated) {
         return new DeltaLakeWriteSchema(snapshot.getSchema(), DeltaLakeSchemaBuilder.columnMappingMode(snapshot),
                 snapshot.getPartitionColumnNames(), DeltaKernelCompat.materializesPartitionColumns(snapshot),
-                snapshot.getTableProperties());
+                snapshot.getTableProperties(), generated);
+    }
+
+    Set<String> generatedIdentities() {
+        return generatedIdentities;
     }
 
     DeltaLakeWriteSchema(StructType logicalSchema, TDeltaLakeColumnMappingMode mode, List<String> partitions,
             boolean materialized, Map<String, String> properties) {
+        this(logicalSchema, mode, partitions, materialized, properties, Set.of());
+    }
+
+    private DeltaLakeWriteSchema(StructType logicalSchema, TDeltaLakeColumnMappingMode mode,
+            List<String> partitions, boolean materialized, Map<String, String> properties, Set<String> generated) {
+        this.generatedIdentities = Set.copyOf(generated);
         this.logicalSchema = logicalSchema;
         this.mode = mode;
         this.fileSchema = DeltaLakeSchemaBuilder.writeSchema(logicalSchema, mode);
@@ -133,6 +149,11 @@ final class DeltaLakeWriteSchema {
         for (Leaf leaf : leaves) {
             if (!seen.add(leaf.wirePath())) {
                 ambiguous.add(leaf.wirePath());
+            }
+        }
+        for (String name : generatedIdentities) {
+            if (ambiguous.contains(physicalTopLevelName(name))) {
+                throw new DorisConnectorException("Ambiguous Delta identity statistics path for " + name);
             }
         }
         List<Column> requested = explicit == null ? List.of() : parseColumns(explicit, STATS_COLUMNS);
@@ -183,9 +204,19 @@ final class DeltaLakeWriteSchema {
         sink.setPartitionColumnLogicalNames(partitions);
         sink.setPartitionColumnPhysicalNames(physicalPartitions);
         sink.setMaterializePartitionColumns(materialized);
-        sink.setCollectColumnStats(collect);
-        sink.setStatsNullCountPaths(List.copyOf(indexed.keySet()));
-        sink.setStatsMinMaxPaths(indexed.values().stream().filter(Leaf::hasBounds).map(Leaf::wirePath).toList());
+        // Request identity bounds even when excluded from data skipping. Only the configured indexed
+        // subset is published as AddFile statistics.
+        Set<String> counts = new LinkedHashSet<>(indexed.keySet());
+        Set<String> bounds = new LinkedHashSet<>();
+        indexed.values().stream().filter(Leaf::hasBounds).map(Leaf::wirePath).forEach(bounds::add);
+        for (String name : generatedIdentities) {
+            String physical = physicalTopLevelName(name);
+            counts.add(physical);
+            bounds.add(physical);
+        }
+        sink.setCollectColumnStats(collect || !generatedIdentities.isEmpty());
+        sink.setStatsNullCountPaths(List.copyOf(counts));
+        sink.setStatsMinMaxPaths(List.copyOf(bounds));
         sink.setStatsStringPrefixLength(prefixLength);
     }
 

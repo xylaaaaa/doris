@@ -24,7 +24,9 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
+import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TResultBatch;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -32,7 +34,32 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
 public class StmtExecutorInternalQueryTest {
+    @Test
+    public void collectsRowsInTheBatchThatReachesTheLimit() throws Exception {
+        StatementBase statement = Mockito.mock(StatementBase.class);
+        Mockito.when(statement.getColLabels()).thenReturn(List.of("violation"));
+        StmtExecutor executor = new StmtExecutor(new ConnectContext(), statement);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        RowBatch empty = new RowBatch();
+        empty.setEos(false);
+        RowBatch last = new RowBatch();
+        last.setEos(false);
+        last.setBatch(new TResultBatch().setRows(List.of(ByteBuffer.wrap(new byte[] {1, '1'}))));
+        LimitUtils.cancelIfReachLimit(last, 1, 1, status -> { });
+        Mockito.when(coordinator.getNext()).thenReturn(empty, last);
+        List<ResultRow> rows = new ArrayList<>();
+        executor.collectInternalRows(coordinator, rows);
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals("1", rows.get(0).get(0));
+        Mockito.verify(coordinator, Mockito.times(2)).getNext();
+    }
+
+
     @Test
     public void testSetSqlHash() {
         StmtExecutor executor = new StmtExecutor(new ConnectContext(), "select * from table1");

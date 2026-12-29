@@ -123,7 +123,7 @@ final class DeltaLakeSchemaBuilder {
         List<ConnectorColumn> columns = columns(snapshot, true, true, true);
         for (int i = 0; i < columns.size(); i++) {
             StructField field = snapshot.getSchema().at(i);
-            if (field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+            if (field.getMetadata().contains(DeltaLakeWriteRules.GENERATION) || DeltaLakeIdentity.present(field)) {
                 // The generated value is evaluated over the coerced target row, after initial slot binding.
                 columns.set(i, columns.get(i).withDefaultValueSql("NULL"));
             } else if (field.getMetadata().contains(DeltaLakeColumnDefaults.KEY)) {

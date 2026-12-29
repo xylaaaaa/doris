@@ -88,8 +88,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Version 72 adds Delta schema evolution, generated columns and default changes.
-        Assertions.assertEquals("72.0", version.getProperty("api.version"));
+        // Version 73 adds CHECK and identity contracts.
+        Assertions.assertEquals("73.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -121,6 +121,7 @@ public class ConnectorPluginSurfaceTest {
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
             ConnectorWritePlanProvider.class,
             org.apache.doris.connector.spi.write.ConnectorWriteRules.class,
+            org.apache.doris.connector.spi.write.ConnectorIdentityColumn.class,
             org.apache.doris.extension.spi.Plugin.class,
             org.apache.doris.extension.spi.PluginFactory.class,
             org.apache.doris.extension.spi.PluginContext.class,

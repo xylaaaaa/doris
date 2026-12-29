@@ -2101,6 +2101,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public LogicalPlan visitAddConstraint(AddConstraintContext ctx) {
         List<String> parts = visitMultipartIdentifier(ctx.table);
         UnboundRelation curTable = new UnboundRelation(StatementScopeIdGenerator.newRelationId(), parts);
+        if (ctx.constraint().checkExpr != null) {
+            return new AddConstraintCommand(ctx.constraintName.getText().toLowerCase(Locale.ROOT), parts,
+                    getExpression(ctx.constraint().checkExpr), getOriginSql(ctx.constraint().checkExpr));
+        }
         ImmutableList<Slot> slots = ctx.constraint().slots.identifierSeq().ident.stream()
                 .map(ident -> new UnboundSlot(ident.getText()))
                 .collect(ImmutableList.toImmutableList());
@@ -2129,7 +2133,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public LogicalPlan visitDropConstraint(DropConstraintContext ctx) {
         List<String> parts = visitMultipartIdentifier(ctx.table);
         UnboundRelation curTable = new UnboundRelation(StatementScopeIdGenerator.newRelationId(), parts);
-        return new DropConstraintCommand(ctx.constraintName.getText().toLowerCase(), curTable);
+        return new DropConstraintCommand(ctx.constraintName.getText().toLowerCase(Locale.ROOT), curTable);
     }
 
     @Override
@@ -4345,8 +4349,19 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             }
         }
         Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
-        return new ColumnDefinition(colName, colType, isKey, aggType, nullableType, autoIncInitValue, defaultValue,
-                onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
+        ColumnDefinition definition = new ColumnDefinition(colName, colType, isKey, aggType, nullableType,
+                autoIncInitValue, defaultValue, onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
+        if (ctx.identityClause() != null) {
+            var identity = ctx.identityClause();
+            try {
+                long start = identity.initial == null ? 1L : Long.parseLong(identity.initial.getText());
+                long step = identity.step == null ? 1L : Long.parseLong(identity.step.getText());
+                definition.setIdentityColumn(start, step, identity.DEFAULT() != null);
+            } catch (NumberFormatException e) {
+                throw new AnalysisException("IDENTITY start and increment must be BIGINT literals", e);
+            }
+        }
+        return definition;
     }
 
     @Override

@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.connector.spi.write.ConnectorIdentityColumn;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -32,6 +33,8 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
@@ -46,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 class ConnectorWriteRuleBinderTest {
@@ -63,6 +67,33 @@ class ConnectorWriteRuleBinderTest {
         slots.add(new SlotReference("derived", IntegerType.INSTANCE));
         slots.add(new SlotReference("operation", IntegerType.INSTANCE));
         return new LogicalEmptyRelation(new RelationId(1), slots);
+    }
+
+    @Test
+    void identityUsesOneOrdinalAcrossTheWholeInputAndChecksAlwaysVsByDefault() {
+        var input = new LogicalEmptyRelation(new RelationId(1), List.of(
+                new SlotReference("id", BigIntType.INSTANCE), new SlotReference("x", IntegerType.INSTANCE)));
+        var columns = List.of(new Column("id", ScalarType.createType(PrimitiveType.BIGINT)),
+                new Column("x", ScalarType.createType(PrimitiveType.INT)));
+        var identity = new ConnectorIdentityColumn(-1, -3, false, OptionalLong.of(-7));
+        var rules = new ConnectorWriteRules(Map.of(), Map.of(), Set.of(), Map.of("id", identity));
+        Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.apply(rules,
+                MemoTestUtils.createCascadesContext(input), input, columns, Set.of("id", "x"), false));
+        Assertions.assertFalse(rules.isBound());
+        Plan output = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
+                columns, Set.of("x"), false);
+        LogicalProject<?> project = Assertions.assertInstanceOf(LogicalProject.class, output);
+        LogicalWindow<?> window = Assertions.assertInstanceOf(LogicalWindow.class, project.child());
+        Assertions.assertEquals(Set.of("id"), rules.getGeneratedIdentities());
+        Assertions.assertTrue(window.getActualWindowExpressions().get(0).getPartitionKeys().isEmpty());
+        Assertions.assertEquals(Set.of(window.getWindowExpressions().get(0).toSlot()),
+                project.getProjects().get(0).getInputSlots());
+        Assertions.assertEquals(BigIntType.INSTANCE, project.getOutput().get(0).getDataType());
+        var explicit = new ConnectorWriteRules(Map.of(), Map.of(), Set.of(),
+                Map.of("id", new ConnectorIdentityColumn(1, 1, true, OptionalLong.empty())));
+        Assertions.assertSame(input, ConnectorWriteRuleBinder.apply(explicit, MemoTestUtils.createCascadesContext(input),
+                input, columns, Set.of("id", "x"), false));
+        Assertions.assertTrue(explicit.getGeneratedIdentities().isEmpty());
     }
 
     @Test

@@ -230,6 +230,9 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         List<RowFilterSpec> rowPolicies = policyContext == null
                 ? accessManager.evalRowFilterPolicies(currentUserIdentity, ctlName, dbName, tableName)
                 : accessManager.evalRowFilterPolicies(policyContext);
+        if (statementContext.isUnfilteredConstraintScan() && (hasDataMask || !rowPolicies.isEmpty())) {
+            throw new AnalysisException("Cannot validate CHECK with a row filter or column mask on " + tableName);
+        }
         statementContext.recordPartitionRowPolicies(logicalPlan, rowPolicies);
         statementContext.validatePartitionPolicy(logicalPlan);
         if (sqlCacheContext.isPresent()) {

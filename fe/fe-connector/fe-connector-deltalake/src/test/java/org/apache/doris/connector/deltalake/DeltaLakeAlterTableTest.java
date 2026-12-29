@@ -631,6 +631,59 @@ class DeltaLakeAlterTableTest {
         Assertions.assertTrue(DeltaLakeWriteRules.required(snapshot));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void addsAndDropsChecksOnlyAfterValidation(String mode) {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode), false);
+        Snapshot initial = latest();
+        String key = "delta.constraints.positive";
+        Assertions.assertThrows(DorisConnectorException.class, () ->
+                ddl.addCheckConstraint(null, handle, "positive", "Key > 0", (version, columns) -> {
+                    throw new DorisConnectorException("existing violation");
+                }));
+        Assertions.assertEquals(0, latest().getVersion());
+        ddl.addCheckConstraint(null, handle, "Positive", "Key > 0", (version, columns) -> {
+            Assertions.assertEquals(0L, version.longValue());
+            Assertions.assertEquals(List.of("Key", "Part"), columns.stream().map(ConnectorColumn::getName).toList());
+        });
+        Snapshot checked = latest();
+        Assertions.assertEquals("Key > 0", checked.getTableProperties().get(key));
+        Assertions.assertTrue(checked.getProtocol().getMinWriterVersion() >= 3);
+        Assertions.assertEquals(initial.getSchema(), checked.getSchema());
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.addCheckConstraint(null, handle,
+                "POSITIVE", "Key > 1", (v, c) -> Assertions.fail("checked a duplicate")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, Map.of(key, "false")));
+        Assertions.assertEquals(1, latest().getVersion());
+        ddl.dropCheckConstraint(null, handle, "POSITIVE");
+        Assertions.assertFalse(latest().getTableProperties().containsKey(key));
+        Assertions.assertEquals(checked.getProtocol(), latest().getProtocol());
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropCheckConstraint(null, handle, "positive"));
+        Assertions.assertEquals(2, latest().getVersion());
+    }
+
+    @Test
+    void concurrentAppendForcesAnotherValidationAndCanPreventPublication() {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        List<Long> scanned = new ArrayList<>();
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.addCheckConstraint(null, handle,
+                "positive", "Key > 0", (version, columns) -> {
+                    scanned.add(version);
+                    if (version == 0) {
+                        try {
+                            appendPhysicalRow(latest(), -3, 11);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    } else {
+                        throw new DorisConnectorException("newly appended row violates check");
+                    }
+                }));
+        Assertions.assertEquals(List.of(0L, 1L), scanned);
+        Assertions.assertEquals(1, latest().getVersion());
+        Assertions.assertFalse(latest().getTableProperties().containsKey("delta.constraints.positive"));
+    }
+
     @Test
     void rejectsInvalidPathsAndIncompleteReordersWithoutPublishing() {
         ConnectorTableHandle handle = create(Map.of(), false);
