@@ -355,7 +355,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     @ParameterizedTest
     @ValueSource(strings = {"invariants", "checkConstraints", "generatedColumns", "identityColumns",
             "allowColumnDefaults", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-            "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
+            "icebergWriterCompatV3", "geospatial", "checkpointProtection",
             "futureWriterFeature", "unsupportedWidening"})
     void rejectsUnsupportedFeaturesOnAppendOverwriteAndAlterWithoutChangingStorage(String feature)
             throws Exception {

@@ -127,6 +127,8 @@ final class DeltaLakeDdl {
             supplied.keySet().removeIf("location"::equalsIgnoreCase);
         }
         Map<String, String> properties = validatedProperties(supplied, true);
+        StructType schema = DeltaLakeCollations.forCreate(new StructType(fields), properties);
+        schema.fields().forEach(field -> byName.put(field.getName(), field));
         String clustering = properties.remove(CLUSTERING_COLUMNS);
         DataLayoutSpec layout = DataLayoutSpec.noDataLayout();
         ConnectorPartitionSpec spec = request.getPartitionSpec();
@@ -150,7 +152,7 @@ final class DeltaLakeDdl {
             }
             layout = DataLayoutSpec.partitioned(layoutColumns(names, byName));
         }
-        return new CreateSpec(new StructType(fields), layout, properties, columnMetadata);
+        return new CreateSpec(schema, layout, properties, columnMetadata);
     }
 
     static StructField toField(ConnectorColumn column) {
@@ -183,6 +185,8 @@ final class DeltaLakeDdl {
             }
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
+                    || DeltaLakeCatalogProperties.COLLATION_MODE.equals(key)
+                    || !creating && DeltaLakeCollations.isProperty(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
                     || DeltaKernelCompat.PROTECTION_BOUNDARY.equalsIgnoreCase(key)
                     || key.startsWith("delta.incommittimestampenablement")
@@ -238,7 +242,7 @@ final class DeltaLakeDdl {
             }
             DataType type = field.getDataType();
             if (type instanceof ArrayType || type instanceof MapType || type instanceof StructType
-                    || type instanceof VariantType) {
+                    || type instanceof VariantType || DeltaLakeCollations.nonBinary(type)) {
                 throw new DorisConnectorException("Unsupported Delta layout column type for " + name + ": " + type);
             }
             columns.add(new Column(field.getName()));
