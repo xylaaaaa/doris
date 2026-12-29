@@ -84,7 +84,7 @@ final class DeltaLakeWriteSchema {
         }
 
         boolean hasBounds() {
-            return !(type instanceof BinaryType || type instanceof VariantType);
+            return !(type instanceof BinaryType || type instanceof VariantType || DeltaLakeCollations.nonBinary(type));
         }
     }
 

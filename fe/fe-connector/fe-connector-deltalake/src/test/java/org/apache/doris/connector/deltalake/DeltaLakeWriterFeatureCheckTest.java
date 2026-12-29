@@ -68,13 +68,31 @@ class DeltaLakeWriterFeatureCheckTest {
 
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
-        Set<String> unsupported = Set.of("icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "futureWriterFeature");
+        Set<String> unsupported = Set.of("geospatial", "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(protocol(unsupported), metadata, DeltaLakeCatalogType.UC));
         Assertions.assertTrue(error.getMessage().contains(metadata.getId()));
         Assertions.assertTrue(error.getMessage().contains(new TreeSet<>(unsupported).toString()));
+    }
+
+    @Test
+    void requiresWriterSupportForCollatedLeavesAndRejectsUnenforceableExpressions() {
+        StructType schema = NOT_NULL.add("labels", new ArrayType(new MapType(StringType.STRING,
+                new StringType("ICU.DE_DE"), true), true));
+        var metadata = metadata(schema, Map.of());
+        for (String feature : List.of("collations", "collations-preview")) {
+            DeltaKernelCompat.checkWriterFeatures(protocol(Set.of(feature)), metadata, DeltaLakeCatalogType.FILESYSTEM);
+            var checks = metadata(schema, Map.of("delta.constraints.c", "id > 0"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                    protocol(Set.of(feature, "checkConstraints")), checks, DeltaLakeCatalogType.GLUE));
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeCollations.checkWrite(
+                    7, Set.of(feature), NOT_NULL.add("p", new StringType("SPARK.UTF8_LCASE")), Set.of("p"), false));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                new Protocol(1, 2), metadata, DeltaLakeCatalogType.FILESYSTEM));
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                protocol(Set.of("domainMetadata")), metadata, DeltaLakeCatalogType.FILESYSTEM));
     }
 
     @Test
